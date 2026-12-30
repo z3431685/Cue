@@ -3599,7 +3599,7 @@
   const DEMO_CMD_WIN = "irm https://cue.mukicheung.com/install.ps1 | iex";
   const DEMO_CMD_FNOS = `services:
   cue:
-    image: zrcrigel/cue:2.1.0-alist
+    image: zrcrigel/cue:2.1.1-alist
     container_name: cue
     restart: unless-stopped
     ports:
