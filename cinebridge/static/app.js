@@ -337,6 +337,12 @@
     paletteCache: new Map(),
     fallbackPosterCache: new Map(),
     prefetchedPosters: new Set(),
+    alistFs: {
+      config: null,
+      path: "/",
+      listing: null,
+      content: null,
+    },
   };
 
   function defaultDeckIndex(len) {
@@ -3280,6 +3286,9 @@
       cd2Url: $("#cd2-url", dialogContent)?.value,
       cd2Root: $("#cd2-root", dialogContent)?.value,
       cd2Token: $("#cd2-token", dialogContent)?.value,
+      alistFsUrl: $("#alist-fs-url", dialogContent)?.value,
+      alistFsToken: $("#alist-fs-token", dialogContent)?.value,
+      alistFsRoot: $("#alist-fs-root", dialogContent)?.value,
     };
   }
 
@@ -3301,6 +3310,9 @@
       ["#cd2-url", snap.cd2Url],
       ["#cd2-root", snap.cd2Root],
       ["#cd2-token", snap.cd2Token],
+      ["#alist-fs-url", snap.alistFsUrl],
+      ["#alist-fs-token", snap.alistFsToken],
+      ["#alist-fs-root", snap.alistFsRoot],
     ];
     for (const [sel, val] of pairs) {
       if (val !== undefined) {
@@ -3312,6 +3324,143 @@
       const chk = $("#settings-douban-enabled", dialogContent);
       if (chk) chk.checked = snap.doubanEnabled;
     }
+  }
+
+  /* ---------- AList 文件读写配置与浏览 ---------- */
+
+  function joinAlistPath(base, name) {
+    const b = String(base || "/").replace(/\/+$/, "") || "/";
+    const n = String(name || "").replace(/^\/+/, "");
+    return b === "/" ? "/" + n : `${b}/${n}`;
+  }
+
+  function formatAlistSize(size) {
+    const n = Number(size || 0);
+    if (!Number.isFinite(n) || n <= 0) return "0 B";
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+    return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  }
+
+  function alistFsConfigFromForm() {
+    return {
+      url: ($("#alist-fs-url")?.value || "").trim(),
+      token: ($("#alist-fs-token")?.value || "").trim(),
+      root: ($("#alist-fs-root")?.value || "/").trim() || "/",
+    };
+  }
+
+  function applyAlistFsConfigToForm(cfg) {
+    if (!cfg) return;
+    const urlEl = $("#alist-fs-url");
+    const rootEl = $("#alist-fs-root");
+    if (urlEl && !urlEl.value.trim()) urlEl.value = cfg.url || "";
+    if (rootEl && !rootEl.value.trim()) rootEl.value = cfg.root || "/";
+  }
+
+  async function loadAlistFsConfig() {
+    if (state.data?.demo_mode) return;
+    try {
+      const cfg = await api("/api/alist/fs/config");
+      state.alistFs.config = cfg;
+      if (cfg.configured) state.alistFs.path = cfg.root || "/";
+      applyAlistFsConfigToForm(cfg);
+      const badge = $("#alist-fs-badge");
+      if (badge) {
+        badge.textContent = cfg.configured ? "已配置" : "未配置";
+        badge.classList.toggle("blue", Boolean(cfg.configured));
+      }
+      renderAlistFsPanel();
+    } catch {
+      renderAlistFsPanel();
+    }
+  }
+
+  function renderAlistFsPanel() {
+    const slot = $("#alist-fs-panel");
+    if (slot) slot.innerHTML = renderAlistFsPanelHtml();
+  }
+
+  function renderAlistFsPanelHtml() {
+    const cfg = state.alistFs.config;
+    if (!cfg) return `<p class="help" style="margin:0;">正在加载 AList 配置…</p>`;
+    if (!cfg.configured) {
+      return `<p class="help" style="margin:0;">填写暴露地址与访问令牌并保存后，即可在此浏览、读取与写入 AList 文件。</p>`;
+    }
+    const s = state.alistFs;
+    const path = s.path || cfg.root || "/";
+    const listing = s.listing;
+    const rowsHtml = listing
+      ? (listing.content || []).length
+        ? listing.content
+            .map(
+              (item) => `
+          <li class="row-item">
+            <div class="row-main">
+              <div class="row-title">${esc(item.name)}</div>
+              <div class="row-sub"><span>${item.is_dir ? "目录" : "文件"}</span><span>·</span><span>${formatAlistSize(item.size)}</span></div>
+            </div>
+            <div class="row-actions">
+              ${
+                item.is_dir
+                  ? `<button type="button" class="text-link" data-action="alist-fs-open" data-path="${esc(item.path)}">进入</button>`
+                  : `<button type="button" class="text-link" data-action="alist-fs-read" data-path="${esc(item.path)}">读取</button>`
+              }
+              <button type="button" class="text-link danger" data-action="alist-fs-remove" data-path="${esc(item.path)}">删除</button>
+            </div>
+          </li>`
+            )
+            .join("")
+        : `<div class="help">该目录为空</div>`
+      : `<div class="help">点击下方「刷新目录」加载文件列表</div>`;
+    const contentHtml = s.content
+      ? `<div class="sub-block" style="margin-top:10px;">
+           <div class="setting-head"><h4>文件内容 · ${esc(s.content.name)}</h4>
+             <button type="button" class="text-link muted" data-action="alist-fs-close-content">收起</button>
+           </div>
+           <textarea class="textarea" rows="6" readonly>${esc(
+             s.content.encoding === "utf-8"
+               ? s.content.content
+               : `[base64, ${s.content.size} 字节]\n${s.content.content}`
+           )}</textarea>
+         </div>`
+      : "";
+    return `
+      <div class="stack">
+        <div class="input-row">
+          <input id="alist-fs-path" class="input" type="text" value="${esc(path)}" placeholder="/" aria-label="AList 目录路径" />
+          <button type="button" class="ghost btn-sm" data-action="alist-fs-list">刷新目录</button>
+          <button type="button" class="ghost btn-sm" data-action="alist-fs-up">上级</button>
+        </div>
+        <ul class="row-list">${rowsHtml}</ul>
+        ${contentHtml}
+        <details class="advanced-drawer">
+          <summary>新建目录 / 写入文件</summary>
+          <div class="advanced-body stack">
+            <div class="input-row">
+              <input id="alist-fs-new-dir" class="input" type="text" placeholder="新目录名，例如 Cue" />
+              <button type="button" class="ghost btn-sm" data-action="alist-fs-mkdir">新建目录</button>
+            </div>
+            <input id="alist-fs-write-name" class="input" type="text" placeholder="文件名，例如 note.txt" />
+            <textarea id="alist-fs-write-content" class="textarea" rows="3" placeholder="文件内容（UTF-8 文本）"></textarea>
+            <div class="btn-row">
+              <button type="button" class="primary btn-sm" data-action="alist-fs-write">写入文件</button>
+              <label class="ghost btn-sm" for="alist-fs-upload-input">上传本地文件</label>
+              <input id="alist-fs-upload-input" type="file" hidden />
+            </div>
+          </div>
+        </details>
+      </div>
+    `;
+  }
+
+  async function loadAlistFsDirectory(path) {
+    const target = String(path || "/").trim() || "/";
+    const data = await api(`/api/alist/fs/list?path=${encodeURIComponent(target)}`);
+    state.alistFs.path = data.path || target;
+    state.alistFs.listing = data;
+    renderAlistFsPanel();
   }
 
   function openSettingsDialog({ openAdvanced = false, focusDouban = false } = {}) {
@@ -3331,6 +3480,7 @@
       refreshDiagnosticsSnapshot();
     }
     renderSettingsDialog({ openAdvanced });
+    loadAlistFsConfig();
     if (!dialogEl.open) {
       dialogEl.classList.remove("closing");
       dialogEl.showModal();
@@ -3661,6 +3811,26 @@ volumes:
                 : ""
             }
           </form>
+        </section>
+
+        <section class="setting-group">
+          <div class="setting-head">
+            <h3 class="setting-title">AList 文件读写</h3>
+            <span id="alist-fs-badge" class="badge ${state.alistFs.config?.configured ? "blue" : ""}">${
+              state.alistFs.config?.configured ? "已配置" : "未配置"
+            }</span>
+          </div>
+          <p class="step-desc" style="margin-top:0;">填写 AList 暴露地址与访问令牌，Cue 即可读取、写入、建目录与删除 AList 文件；令牌经本地密钥加密保存，不会回传前端或写入日志。</p>
+          <form id="alist-fs-form" class="stack">
+            <input id="alist-fs-url" class="input" type="url" placeholder="http://192.168.x.x:5244 或 https://alist.example.com" aria-label="AList 暴露地址" />
+            <input id="alist-fs-token" class="input" type="password" autocomplete="off" placeholder="AList 访问令牌（留空表示保持原令牌）" aria-label="AList 访问令牌" />
+            <input id="alist-fs-root" class="input" type="text" value="/" placeholder="允许操作的根目录，默认 /" aria-label="AList 根目录" />
+            <div class="btn-row">
+              <button type="submit" class="primary btn-sm">保存 AList 配置</button>
+              <button type="button" class="ghost btn-sm" data-action="alist-fs-test">测试连接</button>
+            </div>
+          </form>
+          <div id="alist-fs-panel" class="sub-block" style="margin-top:12px;">${renderAlistFsPanelHtml()}</div>
         </section>
 
         <details class="advanced-drawer" ${openAdvanced ? "open" : ""}>
@@ -4731,6 +4901,145 @@ volumes:
   };
   drawerContent.addEventListener("pointerover", prewarmRowOnApproach, { passive: true });
   drawerContent.addEventListener("touchstart", prewarmRowOnApproach, { passive: true });
+
+  document.addEventListener("submit", async (e) => {
+    const form = e.target;
+    if (form?.id !== "alist-fs-form") return;
+    e.preventDefault();
+    const btn = form.querySelector('[type="submit"]');
+    if (btn?.disabled) return;
+    const cfg = alistFsConfigFromForm();
+    if (!cfg.url) {
+      showToast("请先填写 AList 暴露地址");
+      $("#alist-fs-url")?.focus();
+      return;
+    }
+    if (btn) btn.disabled = true;
+    try {
+      const saved = await api("/api/alist/fs/config", {
+        method: "POST",
+        body: { url: cfg.url, token: cfg.token, root: cfg.root },
+      });
+      state.alistFs.config = saved;
+      state.alistFs.path = saved.root || "/";
+      state.alistFs.listing = null;
+      state.alistFs.content = null;
+      const tokenEl = $("#alist-fs-token");
+      if (tokenEl) tokenEl.value = "";
+      const badge = $("#alist-fs-badge");
+      if (badge) {
+        badge.textContent = saved.configured ? "已配置" : "未配置";
+        badge.classList.toggle("blue", Boolean(saved.configured));
+      }
+      renderAlistFsPanel();
+      showToast("AList 配置已加密保存");
+    } catch (err) {
+      showToast(sanitizeUserErrorMessage(err, "AList 配置保存失败"));
+    } finally {
+      if (btn?.isConnected) btn.disabled = false;
+    }
+  });
+
+  document.addEventListener("click", async (e) => {
+    const btn = e.target.closest?.("[data-action^='alist-fs-']");
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.action;
+    try {
+      if (action === "alist-fs-test") {
+        const cfg = alistFsConfigFromForm();
+        const res = await api("/api/alist/fs/test", { method: "POST", body: cfg.url ? cfg : {} });
+        showToast(res.message || "AList 连接成功");
+      } else if (action === "alist-fs-list") {
+        await loadAlistFsDirectory($("#alist-fs-path")?.value || state.alistFs.path);
+      } else if (action === "alist-fs-up") {
+        const cur = String(state.alistFs.path || "/").replace(/\/+$/, "") || "/";
+        const parent = cur.includes("/") ? cur.slice(0, cur.lastIndexOf("/")) || "/" : "/";
+        await loadAlistFsDirectory(parent);
+      } else if (action === "alist-fs-open") {
+        await loadAlistFsDirectory(btn.dataset.path);
+      } else if (action === "alist-fs-read") {
+        const res = await api(`/api/alist/fs/read?path=${encodeURIComponent(btn.dataset.path || "")}`);
+        state.alistFs.content = res;
+        renderAlistFsPanel();
+      } else if (action === "alist-fs-close-content") {
+        state.alistFs.content = null;
+        renderAlistFsPanel();
+      } else if (action === "alist-fs-mkdir") {
+        const name = ($("#alist-fs-new-dir")?.value || "").trim();
+        if (!name) {
+          showToast("请填写新目录名");
+          return;
+        }
+        await api("/api/alist/fs/mkdir", {
+          method: "POST",
+          body: { path: joinAlistPath(state.alistFs.path, name) },
+        });
+        showToast("目录已创建");
+        await loadAlistFsDirectory(state.alistFs.path);
+      } else if (action === "alist-fs-write") {
+        const name = ($("#alist-fs-write-name")?.value || "").trim();
+        const content = $("#alist-fs-write-content")?.value || "";
+        if (!name) {
+          showToast("请填写文件名");
+          return;
+        }
+        await api("/api/alist/fs/write", {
+          method: "POST",
+          body: { path: joinAlistPath(state.alistFs.path, name), content, mkdir_parents: true },
+        });
+        showToast("文件已写入 AList");
+        await loadAlistFsDirectory(state.alistFs.path);
+      } else if (action === "alist-fs-upload") {
+        $("#alist-fs-upload-input")?.click();
+      } else if (action === "alist-fs-remove") {
+        const target = btn.dataset.path || "";
+        if (!target) return;
+        if (!window.confirm(`确认删除 AList 中的「${target}」？此操作不可撤销。`)) return;
+        await api("/api/alist/fs/remove", { method: "POST", body: { path: target } });
+        showToast("已删除");
+        state.alistFs.content = null;
+        await loadAlistFsDirectory(state.alistFs.path);
+      }
+    } catch (err) {
+      showToast(sanitizeUserErrorMessage(err, "AList 操作失败"));
+    } finally {
+      if (btn?.isConnected) btn.disabled = false;
+    }
+  });
+
+  document.addEventListener("change", async (e) => {
+    if (e.target?.id !== "alist-fs-upload-input") return;
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 20 * 1024 * 1024) {
+      showToast("单个文件不能超过 20 MB");
+      e.target.value = "";
+      return;
+    }
+    try {
+      const base64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || "").split(",")[1] || "");
+        reader.onerror = () => reject(new Error("读取本地文件失败"));
+        reader.readAsDataURL(file);
+      });
+      await api("/api/alist/fs/write", {
+        method: "POST",
+        body: {
+          path: joinAlistPath(state.alistFs.path, file.name),
+          content: base64,
+          encoding: "base64",
+          mkdir_parents: true,
+        },
+      });
+      showToast("文件已上传到 AList");
+      await loadAlistFsDirectory(state.alistFs.path);
+    } catch (err) {
+      showToast(sanitizeUserErrorMessage(err, "AList 上传失败"));
+    } finally {
+      e.target.value = "";
+    }
+  });
 
   document.addEventListener("submit", async (e) => {
     const form = e.target;

@@ -1,4 +1,6 @@
 import base64
+import binascii
+import contextlib
 import hmac
 import os
 import posixpath
@@ -21,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.requests import ClientDisconnect
 
 from . import __version__
+from .alist_fs import MAX_READ_BYTES, MAX_WRITE_BYTES, AlistFs, normalize_alist_path
 from .cd2 import CD2
 from .connectors import (
     _split_bilingual_segment,
@@ -390,6 +393,64 @@ class Connection(Model):
     kind: Literal["alist", "json", "cd2", "gateway", "p115"]
     config: dict[str, str]
     enabled: bool = True
+
+
+class AlistFsConfigBody(Model):
+    """AList 文件读写连接配置请求体。"""
+
+    url: str = Field(default="", max_length=500)
+    token: str = Field(default="", max_length=2000)
+    root: str = Field(default="/", max_length=300)
+    clear_token: bool = False
+
+
+class AlistFsTestBody(Model):
+    """AList 文件读写连接测试请求体，支持临时配置测试。"""
+
+    url: str = Field(default="", max_length=500)
+    token: str = Field(default="", max_length=2000)
+    root: str = Field(default="/", max_length=300)
+
+
+class AlistFsListBody(Model):
+    """AList 目录列表请求体。"""
+
+    path: str = Field(default="/", max_length=1000)
+    page: int = Field(default=1, ge=1, le=10000)
+    per_page: int = Field(default=200, ge=1, le=500)
+    refresh: bool = False
+
+
+class AlistFsSearchBody(Model):
+    """AList 文件搜索请求体。"""
+
+    keywords: str = Field(min_length=1, max_length=100)
+    parent: str = Field(default="/", max_length=1000)
+    page: int = Field(default=1, ge=1, le=10000)
+    per_page: int = Field(default=100, ge=1, le=500)
+    scope: int = Field(default=0, ge=0, le=2)
+
+
+class AlistFsPathBody(Model):
+    """AList 单路径操作请求体。"""
+
+    path: str = Field(min_length=1, max_length=1000)
+
+
+class AlistFsWriteBody(Model):
+    """AList 写入文件请求体，支持 UTF-8 文本与 base64 二进制。"""
+
+    path: str = Field(min_length=1, max_length=1000)
+    content: str = Field(default="", max_length=MAX_WRITE_BYTES)
+    encoding: Literal["utf-8", "base64"] = "utf-8"
+    mkdir_parents: bool = False
+
+
+class AlistFsRenameBody(Model):
+    """AList 重命名请求体。"""
+
+    path: str = Field(min_length=1, max_length=1000)
+    name: str = Field(min_length=1, max_length=255)
 
 
 class CueModeBody(Model):
@@ -1708,6 +1769,159 @@ def create_app(
             filename="Cue.shortcut",
         )
 
+    def _alist_fs_client(override: dict | None = None) -> AlistFs:
+        """按本地加密配置构造 AList 文件系统客户端，测试新地址时不复用旧令牌。"""
+        if is_demo:
+            raise DemoModeBlocked("当前为在线体验站，不支持连接私人 AList 文件服务")
+        cfg = store.get_alist_fs_config(private=True)
+        if override:
+            merged = dict(cfg)
+            new_url = str(override.get("url") or "").strip().rstrip("/")
+            if new_url and new_url != cfg.get("url", "").rstrip("/"):
+                merged["token"] = ""
+            for key in ("url", "token", "root"):
+                if override.get(key):
+                    merged[key] = override[key]
+            cfg = merged
+        if cfg.get("broken"):
+            raise ValueError("AList 令牌已损坏，请在 Cue 设置中重新保存")
+        if not cfg.get("url"):
+            raise ValueError("请先在 Cue 设置中填写 AList 暴露地址与访问令牌")
+        return AlistFs(cfg, connection_id="alist-fs")
+
+    @staticmethod
+    def _close_alist_fs_client(client: AlistFs) -> None:
+        """安全关闭 AList 客户端持有的 HTTP 资源。"""
+        if hasattr(client, "http") and hasattr(client.http, "close"):
+            client.http.close()
+
+    @staticmethod
+    def _alist_fs_prepare_parent(client: AlistFs, path: str) -> None:
+        """按需预创建目标文件的父目录，已存在则忽略。"""
+        target = normalize_alist_path(path, client.root)
+        parent = posixpath.dirname(target) or "/"
+        if parent not in ("/", client.root):
+            with contextlib.suppress(ValueError):
+                client.mkdir(parent)
+
+    @app.get("/api/alist/fs/config")
+    def alist_fs_config():
+        """获取脱敏后的 AList 文件读写配置。"""
+        if is_demo:
+            return {"demo_mode": True, "url": "", "root": "/", "has_token": False, "configured": False}
+        return {"demo_mode": False, **store.get_alist_fs_config()}
+
+    @app.post("/api/alist/fs/config")
+    def alist_fs_config_save(body: AlistFsConfigBody):
+        """保存 AList 暴露地址、访问令牌与根目录，令牌加密落库。"""
+        _guard_demo()
+        return store.save_alist_fs_config(
+            body.url,
+            body.token,
+            body.root,
+            clear_token=body.clear_token,
+        )
+
+    @app.post("/api/alist/fs/test")
+    def alist_fs_test(body: AlistFsTestBody | None = None):
+        """测试 AList 连接与令牌有效性，可在保存前传入临时地址与令牌。"""
+        _guard_demo()
+        override = body.model_dump(exclude_none=True) if body else None
+        client = _alist_fs_client(override)
+        try:
+            return client.test()
+        finally:
+            _close_alist_fs_client(client)
+
+    @app.get("/api/alist/fs/list")
+    def alist_fs_list(path: str = "", page: int = 1, per_page: int = 200, refresh: bool = False):
+        """列出 AList 指定目录下的文件与子目录。"""
+        _guard_demo()
+        client = _alist_fs_client()
+        try:
+            return client.list(path, page=page, per_page=per_page, refresh=refresh)
+        finally:
+            _close_alist_fs_client(client)
+
+    @app.get("/api/alist/fs/get")
+    def alist_fs_get(path: str = ""):
+        """获取 AList 文件或目录的详情。"""
+        _guard_demo()
+        client = _alist_fs_client()
+        try:
+            return client.get(path)
+        finally:
+            _close_alist_fs_client(client)
+
+    @app.get("/api/alist/fs/read")
+    def alist_fs_read(path: str = "", max_bytes: int = MAX_READ_BYTES):
+        """读取 AList 文件内容（文本或 base64），不向直链转发令牌。"""
+        _guard_demo()
+        client = _alist_fs_client()
+        try:
+            return client.read(path, max_bytes=max_bytes)
+        finally:
+            _close_alist_fs_client(client)
+
+    @app.post("/api/alist/fs/search")
+    def alist_fs_search(body: AlistFsSearchBody):
+        """在 AList 指定目录范围内搜索文件或目录。"""
+        _guard_demo()
+        client = _alist_fs_client()
+        try:
+            return client.search(body.keywords, parent=body.parent, page=body.page, per_page=body.per_page, scope=body.scope)
+        finally:
+            _close_alist_fs_client(client)
+
+    @app.post("/api/alist/fs/mkdir")
+    def alist_fs_mkdir(body: AlistFsPathBody):
+        """在 AList 中创建目录。"""
+        _guard_demo()
+        client = _alist_fs_client()
+        try:
+            return client.mkdir(body.path)
+        finally:
+            _close_alist_fs_client(client)
+
+    @app.post("/api/alist/fs/write")
+    def alist_fs_write(body: AlistFsWriteBody):
+        """写入文本或 base64 文件内容到 AList。"""
+        _guard_demo()
+        client = _alist_fs_client()
+        try:
+            if body.encoding == "base64":
+                try:
+                    payload = base64.b64decode(body.content, validate=True)
+                except (ValueError, binascii.Error):
+                    raise ValueError("base64 内容格式不正确") from None
+            else:
+                payload = body.content.encode("utf-8")
+            if body.mkdir_parents:
+                _alist_fs_prepare_parent(client, body.path)
+            return client.write(body.path, payload)
+        finally:
+            _close_alist_fs_client(client)
+
+    @app.post("/api/alist/fs/rename")
+    def alist_fs_rename(body: AlistFsRenameBody):
+        """重命名 AList 文件或目录。"""
+        _guard_demo()
+        client = _alist_fs_client()
+        try:
+            return client.rename(body.path, body.name)
+        finally:
+            _close_alist_fs_client(client)
+
+    @app.post("/api/alist/fs/remove")
+    def alist_fs_remove(body: AlistFsPathBody):
+        """删除 AList 文件或目录。"""
+        _guard_demo()
+        client = _alist_fs_client()
+        try:
+            return client.remove(body.path)
+        finally:
+            _close_alist_fs_client(client)
+
     @app.get("/api/diagnostics")
     def diagnostics():
         if is_demo:
@@ -1721,12 +1935,14 @@ def create_app(
                 "tasks_summary": {},
                 "worker_error": "",
                 "recent_events": [],
+                "alist_fs_configured": False,
             }
         conns = store.connections()
         return {
             "app": "Cue",
             "version": __version__,
             "mode": store.get_setting("mode", ""),
+            "alist_fs_configured": bool(store.get_alist_fs_config()["configured"]),
             "connections": [
                 {
                     "kind": c["kind"],

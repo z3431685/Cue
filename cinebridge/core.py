@@ -550,6 +550,60 @@ class Store:
         with self.db() as db:
             return {r[0]: r[1] for r in db.execute("SELECT key,value FROM settings")}
 
+    def get_alist_fs_config(self, private: bool = False) -> dict:
+        """读取 AList 文件读写配置，令牌以本地密钥解密，默认仅返回脱敏信息。"""
+        url = self.get_setting("alist_fs_url", "").strip()
+        root = normalize_cloud_path(self.get_setting("alist_fs_root", "/"), default="/")
+        enc_token = self.get_setting("alist_fs_token", "")
+        token = ""
+        if enc_token:
+            try:
+                token = self.cipher.decrypt(enc_token.encode()).decode()
+            except (InvalidToken, ValueError, TypeError):
+                token = ""
+        if private:
+            return {
+                "url": url,
+                "token": token,
+                "root": root,
+                "has_token": bool(token),
+                "broken": bool(enc_token and not token),
+            }
+        return {"url": url, "root": root, "has_token": bool(token), "configured": bool(url)}
+
+    def save_alist_fs_config(self, url: str, token: str = "", root: str = "/", clear_token: bool = False) -> dict:
+        """校验并加密保存 AList 文件读写配置，返回脱敏后的配置。"""
+        from urllib.parse import urlsplit
+
+        clean_url = str(url or "").strip().rstrip("/")
+        parsed = urlsplit(clean_url)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("AList 暴露地址须为 HTTP(S)，且不能包含查询参数或用户名密码")
+        clean_root = normalize_cloud_path(root, default="/")
+        old_token = self.get_alist_fs_config(private=True)["token"]
+        clean_token = "" if clear_token else str(token or "").strip()
+        if clean_token.lower().startswith("bearer "):
+            clean_token = clean_token[7:].strip()
+        final_token = clean_token or old_token
+        enc_token = self.cipher.encrypt(final_token.encode()).decode() if final_token else ""
+        with self.write_db() as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)",
+                [
+                    ("alist_fs_url", clean_url),
+                    ("alist_fs_root", clean_root),
+                    ("alist_fs_token", enc_token),
+                ],
+            )
+        return self.get_alist_fs_config(private=False)
+
     def has_remote_password(self) -> bool:
         return bool(self.get_setting("remote_password_hash", ""))
 
