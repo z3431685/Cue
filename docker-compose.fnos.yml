@@ -1,9 +1,9 @@
 # 飞牛 NAS（fnOS）专用零配置 Compose：无需下载代码仓库，在飞牛「Docker -> Compose -> 新增项目」直接粘贴点启动即可
-# 镜像来自 Docker Hub: zrcrigel/cue（海外环境也可改为 ghcr.io/z3431685/cue:2.1.1-alist）
+# 镜像来自 Docker Hub: zrcrigel/cue（海外环境也可改为 ghcr.io/z3431685/cue:2.1.2-alist）
 # 启动后浏览器打开 http://你的飞牛局域网IP:8766，按页面两步引导扫码绑定 115 即可
 services:
   cue:
-    image: zrcrigel/cue:2.1.1-alist
+    image: zrcrigel/cue:2.1.2-alist
     container_name: cue
     init: true
     restart: unless-stopped

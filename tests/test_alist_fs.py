@@ -193,7 +193,13 @@ def test_alist_fs_api_config_secret_redaction_and_files(tmp_path, monkeypatch):
         json={"url": "http://alist.local:5244/", "token": "super-secret-token", "root": "/cue"},
     )
     assert saved.status_code == 200
-    assert saved.json() == {"url": "http://alist.local:5244", "root": "/cue", "has_token": True, "configured": True}
+    assert saved.json() == {
+        "url": "http://alist.local:5244",
+        "root": "/cue",
+        "has_token": True,
+        "token_masked": "*******",
+        "configured": True,
+    }
     assert "super-secret-token" not in saved.text
     assert "super-secret-token" not in c.get("/api/alist/fs/config").text
     assert "super-secret-token" not in c.get("/api/diagnostics").text

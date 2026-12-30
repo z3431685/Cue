@@ -111,7 +111,7 @@ prepare_python_environment() {
     CINEBRIDGE_DATA="$TRIM_PKGVAR/data" "$venv/bin/python" "$TRIM_APPDEST/server/fnos_server.py" --check-runtime \
         >> "$TRIM_PKGVAR/logs/install.log" 2>&1 \
         || package_fail "Cue 运行时依赖自检失败，详情请查看 $TRIM_PKGVAR/logs/install.log。"
-    printf '%s\n' "${TRIM_APPVER:-2.1.1-1} $architecture" > "$TRIM_PKGVAR/run/installed-version"
+    printf '%s\n' "${TRIM_APPVER:-2.1.2-1} $architecture" > "$TRIM_PKGVAR/run/installed-version"
 }
 
 prepare_application_storage() {

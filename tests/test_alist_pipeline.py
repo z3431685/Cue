@@ -273,10 +273,13 @@ def test_store_pipeline_config_encryption_and_live_quark_cookie(tmp_path, monkey
             return FakeResponse(
                 {
                     "code": 200,
-                    "data": [
-                        {"driver": "Local", "addition": "{}"},
-                        {"driver": "Quark", "addition": json_mod.dumps({"cookie": "live-alist-cookie"})},
-                    ],
+                    "data": {
+                        "content": [
+                            {"driver": "Local", "addition": "{}"},
+                            {"driver": "Quark", "addition": json_mod.dumps({"cookie": "live-alist-cookie"})},
+                        ],
+                        "total": 2,
+                    },
                 }
             )
 
@@ -363,3 +366,82 @@ def test_engine_alist_pipeline_end_to_end(tmp_path, monkeypatch):
     assert result["renamed_files"] == ["沙丘 (2021) [4K HDR].mkv"]
     store.set_setting("mode", "alist")
     assert engine.search("沙丘")["items"] == []
+
+
+def test_alist_fs_and_pipeline_masked_credentials(tmp_path):
+    store = Store(tmp_path)
+    fs = store.save_alist_fs_config("http://alist.local:5244", "alist-token", "/")
+    assert fs["token_masked"] == "*******"
+    assert "alist-token" not in json_mod.dumps(fs)
+    assert store.get_alist_fs_config()["token_masked"] == "*******"
+
+    saved = store.save_alist_pipeline_config(
+        ta_search_api_key="ta-secret",
+        ta_search_page=3,
+        llm_base_url="https://llm.local/v1",
+        llm_api_key="llm-secret",
+        llm_model="demo-model",
+        quark_cookie="quark-secret",
+        quark_root="/Cue影音",
+        tmdb_api_key="tmdb-secret",
+    )
+    for key in ("ta_search_api_key_masked", "llm_api_key_masked", "quark_cookie_masked", "tmdb_api_key_masked"):
+        assert saved[key] == "*******"
+    assert "ta-secret" not in json_mod.dumps(saved)
+    assert "llm-secret" not in json_mod.dumps(saved)
+    assert "quark-secret" not in json_mod.dumps(saved)
+    assert "tmdb-secret" not in json_mod.dumps(saved)
+
+
+def test_pipeline_partial_save_keeps_existing_values(tmp_path):
+    store = Store(tmp_path)
+    store.save_alist_fs_config("http://alist.local:5244", "alist-token", "/")
+    store.save_alist_pipeline_config(
+        ta_search_api_key="ta-secret",
+        ta_search_page=3,
+        llm_base_url="https://llm.local/v1",
+        llm_api_key="llm-secret",
+        llm_model="demo-model",
+        quark_cookie="quark-secret",
+        quark_root="/Cue影音",
+        tmdb_api_key="tmdb-secret",
+    )
+    saved = store.save_alist_pipeline_config(tmdb_api_key="tmdb-new")
+    private = store.get_alist_pipeline_config(private=True)
+    assert private["ta_search_api_key"] == "ta-secret"
+    assert private["ta_search_page"] == 3
+    assert private["llm_base_url"] == "https://llm.local/v1"
+    assert private["llm_api_key"] == "llm-secret"
+    assert private["llm_model"] == "demo-model"
+    assert private["quark_cookie"] == "quark-secret"
+    assert private["quark_root"] == "/Cue影音"
+    assert private["tmdb_api_key"] == "tmdb-new"
+    assert saved["ta_search_api_key_masked"] == "*******"
+
+
+def test_quark_cookie_legacy_list_shape_and_no_empty_cache(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    store.save_alist_fs_config("http://alist.local:5244", "alist-token", "/")
+    payloads = [
+        {"code": 200, "data": {"content": []}},
+        {"code": 200, "data": [{"driver": "Quark", "addition": {"cookie": "legacy-cookie"}}]},
+    ]
+    calls = []
+
+    class FakeClient:
+        def __init__(self, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, headers=None):
+            return FakeResponse(payloads[min(len(calls), len(payloads) - 1)])
+
+    monkeypatch.setattr("httpx.Client", FakeClient)
+    assert store.get_quark_cookie() == ""
+    calls.append(1)
+    assert store.get_quark_cookie() == "legacy-cookie"

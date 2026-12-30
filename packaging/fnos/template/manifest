@@ -13,4 +13,4 @@ service_port               = 8766
 checkport                  = true
 ctl_stop                   = true
 disable_authorization_path = true
-changelog                  = 2.1.1-1 飞牛 fnOS 原生离线安装包，内置 Linux x86_64 完整运行依赖，支持 115 扫码直连、豆瓣想看自动追更与 iPhone 侧键识屏入库。
+changelog                  = 2.1.2-1 飞牛 fnOS 原生离线安装包，内置 Linux x86_64 完整运行依赖，支持 115 扫码直连、豆瓣想看自动追更与 iPhone 侧键识屏入库。

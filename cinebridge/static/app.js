@@ -3377,10 +3377,38 @@
     return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
   }
 
+  const MASKED_CREDENTIAL = "*******";
+
+  function credentialValue(sel) {
+    const el = $(sel);
+    if (!el || el.dataset.masked === "true") return "";
+    return (el.value || "").trim();
+  }
+
+  function setMaskedCredential(sel, masked) {
+    const el = $(sel);
+    if (!el) return;
+    if (masked) {
+      el.value = MASKED_CREDENTIAL;
+      el.dataset.masked = "true";
+    } else if (el.dataset.masked === "true") {
+      el.value = "";
+      delete el.dataset.masked;
+    }
+  }
+
+  document.addEventListener("focusin", (e) => {
+    const el = e.target;
+    if (el?.dataset?.masked === "true") {
+      el.value = "";
+      delete el.dataset.masked;
+    }
+  });
+
   function alistFsConfigFromForm() {
     return {
       url: ($("#alist-fs-url")?.value || "").trim(),
-      token: ($("#alist-fs-token")?.value || "").trim(),
+      token: credentialValue("#alist-fs-token"),
       root: ($("#alist-fs-root")?.value || "/").trim() || "/",
     };
   }
@@ -3391,6 +3419,7 @@
     const rootEl = $("#alist-fs-root");
     if (urlEl && !urlEl.value.trim()) urlEl.value = cfg.url || "";
     if (rootEl && !rootEl.value.trim()) rootEl.value = cfg.root || "/";
+    setMaskedCredential("#alist-fs-token", cfg.token_masked);
   }
 
   async function loadAlistFsConfig() {
@@ -3422,6 +3451,15 @@
     for (const [sel, val] of pairs) {
       const el = $(sel);
       if (el && !el.value.trim()) el.value = val;
+    }
+    for (const [sel, masked] of [
+      ["#ta-search-api-key", cfg.ta_search_api_key_masked],
+      ["#llm-api-key", cfg.llm_api_key_masked],
+      ["#quark-cookie", cfg.quark_cookie_masked],
+      ["#tmdb-api-key", cfg.tmdb_api_key_masked],
+      ["#alist-proxy-url", cfg.proxy_url_masked],
+    ]) {
+      setMaskedCredential(sel, masked);
     }
     const proxyEl = $("#alist-proxy-url");
     if (proxyEl) {
@@ -3599,7 +3637,7 @@
   const DEMO_CMD_WIN = "irm https://cue.mukicheung.com/install.ps1 | iex";
   const DEMO_CMD_FNOS = `services:
   cue:
-    image: zrcrigel/cue:2.1.1-alist
+    image: zrcrigel/cue:2.1.2-alist
     container_name: cue
     restart: unless-stopped
     ports:
@@ -5191,8 +5229,7 @@ volumes:
       state.alistFs.path = saved.root || "/";
       state.alistFs.listing = null;
       state.alistFs.content = null;
-      const tokenEl = $("#alist-fs-token");
-      if (tokenEl) tokenEl.value = "";
+      setMaskedCredential("#alist-fs-token", saved.token_masked);
       const badge = $("#alist-fs-badge");
       if (badge) {
         badge.textContent = saved.configured ? "已配置" : "未配置";
@@ -5218,23 +5255,18 @@ volumes:
       const saved = await api("/api/alist/pipeline/config", {
         method: "POST",
         body: {
-          ta_search_api_key: $("#ta-search-api-key")?.value || "",
-          ta_search_page: Number($("#ta-search-page")?.value || 1),
+          ta_search_api_key: credentialValue("#ta-search-api-key"),
+          ta_search_page: $("#ta-search-page")?.value ? Number($("#ta-search-page").value) : null,
           llm_base_url: $("#llm-base-url")?.value || "",
-          llm_api_key: $("#llm-api-key")?.value || "",
+          llm_api_key: credentialValue("#llm-api-key"),
           llm_model: $("#llm-model")?.value || "",
-          quark_cookie: $("#quark-cookie")?.value || "",
-          quark_root: $("#quark-root")?.value || "/",
-          tmdb_api_key: $("#tmdb-api-key")?.value || "",
-          proxy_url: $("#alist-proxy-url")?.value || "",
+          quark_cookie: credentialValue("#quark-cookie"),
+          quark_root: $("#quark-root")?.value || "",
+          tmdb_api_key: credentialValue("#tmdb-api-key"),
+          proxy_url: credentialValue("#alist-proxy-url"),
           clear_proxy_url: Boolean($("#alist-proxy-clear")?.checked),
         },
       });
-      $("#ta-search-api-key").value = "";
-      $("#llm-api-key").value = "";
-      $("#quark-cookie").value = "";
-      $("#tmdb-api-key").value = "";
-      $("#alist-proxy-url").value = "";
       const clearProxy = $("#alist-proxy-clear");
       if (clearProxy) clearProxy.checked = false;
       applyAlistPipelineConfigToForm(saved);

@@ -458,14 +458,14 @@ class AlistPipelineConfigBody(Model):
 
     ta_search_api_key: str = Field(default="", max_length=512)
     clear_ta_search_api_key: bool = False
-    ta_search_page: int = Field(default=1, ge=1, le=5)
+    ta_search_page: int | None = Field(default=None, ge=1, le=5)
     llm_base_url: str = Field(default="", max_length=500)
     llm_api_key: str = Field(default="", max_length=512)
     clear_llm_api_key: bool = False
     llm_model: str = Field(default="", max_length=120)
     quark_cookie: str = Field(default="", max_length=8192)
     clear_quark_cookie: bool = False
-    quark_root: str = Field(default="/", max_length=500)
+    quark_root: str = Field(default="", max_length=500)
     tmdb_api_key: str = Field(default="", max_length=512)
     clear_tmdb_api_key: bool = False
     proxy_url: str = Field(default="", max_length=500)

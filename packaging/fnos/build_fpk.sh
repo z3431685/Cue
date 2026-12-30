@@ -41,7 +41,7 @@ APP_VERSION="$("$PYTHON_BIN" -c '
 import re, pathlib
 txt = pathlib.Path("'"$CINEBRIDGE_SRC/__init__.py"'").read_text(encoding="utf-8")
 m = re.search(r"__version__\s*=\s*[\"\x27]([^\"\x27]+)[\"\x27]", txt)
-print(m.group(1) if m else "2.1.1")
+print(m.group(1) if m else "2.1.2")
 ')"
 PKG_RELEASE="${CUE_FPK_RELEASE:-1}"
 FPK_VERSION="${APP_VERSION}-${PKG_RELEASE}"

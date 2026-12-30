@@ -24,6 +24,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 LOGGER = logging.getLogger(__name__)
 LOG_PREFIX = "【AList转存】"
+MASKED_CREDENTIAL = "*******"
 LIBRARY_LOG_PREFIX = "【Cue片库】"
 VIEWER_IP_CTX: contextvars.ContextVar[str] = contextvars.ContextVar("cue_viewer_ip", default="")
 
@@ -595,7 +596,13 @@ class Store:
                 "has_token": bool(token),
                 "broken": bool(enc_token and not token),
             }
-        return {"url": url, "root": root, "has_token": bool(token), "configured": bool(url)}
+        return {
+            "url": url,
+            "root": root,
+            "has_token": bool(token),
+            "token_masked": MASKED_CREDENTIAL if token else "",
+            "configured": bool(url),
+        }
 
     def save_alist_fs_config(self, url: str, token: str = "", root: str = "/", clear_token: bool = False) -> dict:
         """校验并加密保存 AList 文件读写配置，返回脱敏后的配置。"""
@@ -661,6 +668,11 @@ class Store:
             "has_quark_cookie": bool(quark_cookie),
             "has_tmdb_api_key": bool(tmdb_key),
             "has_proxy_url": proxy["has_proxy_url"],
+            "ta_search_api_key_masked": MASKED_CREDENTIAL if ta_key else "",
+            "llm_api_key_masked": MASKED_CREDENTIAL if llm_key else "",
+            "quark_cookie_masked": MASKED_CREDENTIAL if quark_cookie else "",
+            "tmdb_api_key_masked": MASKED_CREDENTIAL if tmdb_key else "",
+            "proxy_url_masked": MASKED_CREDENTIAL if proxy["has_proxy_url"] else "",
             "proxy_host": proxy["proxy_host"],
             "configured": bool(
                 ta_key and (self.get_alist_fs_config(private=True)["token"] or quark_cookie)
@@ -742,14 +754,14 @@ class Store:
         *,
         ta_search_api_key: str = "",
         clear_ta_search_api_key: bool = False,
-        ta_search_page: int = 1,
+        ta_search_page: int | None = None,
         llm_base_url: str = "",
         llm_api_key: str = "",
         clear_llm_api_key: bool = False,
         llm_model: str = "",
         quark_cookie: str = "",
         clear_quark_cookie: bool = False,
-        quark_root: str = "/",
+        quark_root: str = "",
         tmdb_api_key: str = "",
         clear_tmdb_api_key: bool = False,
         proxy_url: str = "",
@@ -763,13 +775,21 @@ class Store:
             parsed = urlsplit(clean_url)
             if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
                 raise ValueError("模型 API Base URL 须为 HTTP(S)，且不能包含用户名密码")
+        else:
+            clean_url = self.get_setting("llm_base_url", "").strip()
+        raw_page = self.get_setting("ta_search_page", "1") if ta_search_page is None else ta_search_page
         try:
-            clean_page = int(ta_search_page)
+            clean_page = int(raw_page)
         except (TypeError, ValueError):
             raise ValueError("TA 搜查询页数须为 1–5 的整数") from None
         if not 1 <= clean_page <= 5:
             raise ValueError("TA 搜查询页数须为 1–5 的整数")
-        clean_root = normalize_cloud_path(quark_root, default="/")
+        clean_root = (
+            normalize_cloud_path(quark_root, default="/")
+            if str(quark_root or "").strip()
+            else normalize_cloud_path(self.get_setting("quark_root", "/"), default="/")
+        )
+        clean_model = str(llm_model or "").strip()[:120] or self.get_setting("llm_model", "")
         clean_proxy = "" if clear_proxy_url else self.validate_proxy_url(proxy_url)
         if clean_proxy:
             encrypted_proxy = self.cipher.encrypt(clean_proxy.encode()).decode()
@@ -794,7 +814,7 @@ class Store:
                     ("ta_search_page", str(clean_page)),
                     ("llm_base_url", clean_url),
                     ("llm_api_key", _secret("llm_api_key", llm_api_key, clear_llm_api_key)),
-                    ("llm_model", str(llm_model or "").strip()[:120]),
+                    ("llm_model", clean_model),
                     ("quark_cookie", _secret("quark_cookie", quark_cookie, clear_quark_cookie)),
                     ("quark_root", clean_root),
                     ("tmdb_api_key", _secret("tmdb_api_key", tmdb_api_key, clear_tmdb_api_key)),
@@ -824,10 +844,22 @@ class Store:
                     )
                     resp.raise_for_status()
                 obj = resp.json()
-                if isinstance(obj, dict) and obj.get("code") == 200 and isinstance(obj.get("data"), list):
-                    for storage in obj["data"]:
+                storages = []
+                if isinstance(obj, dict) and obj.get("code") == 200:
+                    data = obj.get("data")
+                    if isinstance(data, dict):
+                        raw_storages = data.get("content")
+                        if not isinstance(raw_storages, list):
+                            raw_storages = data.get("list")
+                        if isinstance(raw_storages, list):
+                            storages = raw_storages
+                    elif isinstance(data, list):
+                        storages = data
+                    quark_count = 0
+                    for storage in storages:
                         if not isinstance(storage, dict) or str(storage.get("driver") or "").lower() != "quark":
                             continue
+                        quark_count += 1
                         addition = storage.get("addition")
                         if isinstance(addition, str):
                             try:
@@ -839,15 +871,25 @@ class Store:
                             if cookie:
                                 live = cookie
                                 break
+                    LOGGER.info(
+                        f"{LOG_PREFIX} action=get_quark_cookie result=alist_checked "
+                        f"storage_count={len(storages)} quark_count={quark_count} cookie_found={bool(live)}"
+                    )
+                else:
+                    code = obj.get("code") if isinstance(obj, dict) else "-"
+                    msg = str(obj.get("message") or "")[:80] if isinstance(obj, dict) else ""
+                    LOGGER.warning(
+                        f"{LOG_PREFIX} action=get_quark_cookie result=alist_bad_response code={code} message={msg}"
+                    )
                 if not live:
-                    LOGGER.warning(f"{LOG_PREFIX} action=get_quark_cookie result=no_quark_storage")
+                    LOGGER.warning(f"{LOG_PREFIX} action=get_quark_cookie result=no_quark_cookie")
             except Exception as exc:
                 LOGGER.warning(
                     f"{LOG_PREFIX} action=get_quark_cookie result=alist_failed reason={type(exc).__name__}"
                 )
         cookie = live or self._decrypt_setting("quark_cookie")
         with self._quark_cookie_lock:
-            self._quark_cookie_cache = (time.time(), cookie)
+            self._quark_cookie_cache = (time.time(), cookie) if cookie else (0.0, "")
         return cookie
 
     @staticmethod
