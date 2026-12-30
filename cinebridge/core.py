@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import posixpath
 import re
@@ -21,6 +22,8 @@ from urllib.parse import unquote, urlsplit
 
 from cryptography.fernet import Fernet, InvalidToken
 
+LOGGER = logging.getLogger(__name__)
+LOG_PREFIX = "【AList转存】"
 VIEWER_IP_CTX: contextvars.ContextVar[str] = contextvars.ContextVar("cue_viewer_ip", default="")
 _TRUSTED_V4_NETS = (
     ipaddress.ip_network("127.0.0.0/8"),
@@ -446,6 +449,8 @@ class Store:
             self.token = private_file(self.directory / "admin.token", secrets.token_urlsafe(32))
             self.path = self.directory / "cinebridge.db"
             self._last_resource_cleanup = 0.0
+            self._quark_cookie_lock = threading.Lock()
+            self._quark_cookie_cache = (0.0, "")
             with self.db() as db:
                 db.executescript("""
                 PRAGMA journal_mode=WAL;
@@ -603,6 +608,147 @@ class Store:
                 ],
             )
         return self.get_alist_fs_config(private=False)
+
+    def _decrypt_setting(self, key: str) -> str:
+        """解密单个本地加密设置项，密钥损坏时返回空串。"""
+        raw = self.get_setting(key, "")
+        if not raw:
+            return ""
+        try:
+            return self.cipher.decrypt(raw.encode()).decode()
+        except (InvalidToken, ValueError, TypeError):
+            return ""
+
+    def get_alist_pipeline_config(self, private: bool = False) -> dict:
+        """读取 AList 自动转存链路配置，凭据字段默认脱敏。"""
+        ta_key = self._decrypt_setting("ta_search_api_key")
+        llm_key = self._decrypt_setting("llm_api_key")
+        quark_cookie = self._decrypt_setting("quark_cookie")
+        try:
+            page = max(1, min(5, int(self.get_setting("ta_search_page", "1"))))
+        except (TypeError, ValueError):
+            page = 1
+        base = {
+            "ta_search_page": page,
+            "llm_base_url": self.get_setting("llm_base_url", "").strip(),
+            "llm_model": self.get_setting("llm_model", "").strip(),
+            "quark_root": normalize_cloud_path(self.get_setting("quark_root", "/"), default="/"),
+            "has_ta_search_api_key": bool(ta_key),
+            "has_llm_api_key": bool(llm_key),
+            "has_quark_cookie": bool(quark_cookie),
+            "configured": bool(
+                ta_key and (self.get_alist_fs_config(private=True)["token"] or quark_cookie)
+            ),
+        }
+        if private:
+            base.update(
+                {
+                    "ta_search_api_key": ta_key,
+                    "llm_api_key": llm_key,
+                    "quark_cookie": quark_cookie,
+                }
+            )
+        return base
+
+    def save_alist_pipeline_config(
+        self,
+        *,
+        ta_search_api_key: str = "",
+        clear_ta_search_api_key: bool = False,
+        ta_search_page: int = 1,
+        llm_base_url: str = "",
+        llm_api_key: str = "",
+        clear_llm_api_key: bool = False,
+        llm_model: str = "",
+        quark_cookie: str = "",
+        clear_quark_cookie: bool = False,
+        quark_root: str = "/",
+    ) -> dict:
+        """校验并加密保存 AList 自动转存链路配置，返回脱敏配置。"""
+        from urllib.parse import urlsplit
+
+        clean_url = str(llm_base_url or "").strip().rstrip("/")
+        if clean_url:
+            parsed = urlsplit(clean_url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+                raise ValueError("模型 API Base URL 须为 HTTP(S)，且不能包含用户名密码")
+        try:
+            clean_page = int(ta_search_page)
+        except (TypeError, ValueError):
+            raise ValueError("TA 搜查询页数须为 1–5 的整数") from None
+        if not 1 <= clean_page <= 5:
+            raise ValueError("TA 搜查询页数须为 1–5 的整数")
+        clean_root = normalize_cloud_path(quark_root, default="/")
+
+        def _secret(key: str, new: str, clear: bool) -> str:
+            if clear:
+                return ""
+            text = str(new or "").strip()
+            if text:
+                return self.cipher.encrypt(text.encode()).decode()
+            return self.get_setting(key, "")
+
+        with self.write_db() as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)",
+                [
+                    ("ta_search_api_key", _secret("ta_search_api_key", ta_search_api_key, clear_ta_search_api_key)),
+                    ("ta_search_page", str(clean_page)),
+                    ("llm_base_url", clean_url),
+                    ("llm_api_key", _secret("llm_api_key", llm_api_key, clear_llm_api_key)),
+                    ("llm_model", str(llm_model or "").strip()[:120]),
+                    ("quark_cookie", _secret("quark_cookie", quark_cookie, clear_quark_cookie)),
+                    ("quark_root", clean_root),
+                ],
+            )
+        LOGGER.info(f"{LOG_PREFIX} action=save_pipeline_config result=success page={clean_page}")
+        return self.get_alist_pipeline_config(private=False)
+
+    def get_quark_cookie(self, max_age: float = 300.0) -> str:
+        """优先从 AList 夸克存储实时读取 Cookie，失败时回退到加密保存的手填 Cookie。"""
+        now = time.time()
+        with self._quark_cookie_lock:
+            cached_at, cached = self._quark_cookie_cache
+            if cached and now - cached_at < max_age:
+                return cached
+        alist = self.get_alist_fs_config(private=True)
+        live = ""
+        if alist["url"] and alist["token"]:
+            try:
+                import httpx
+
+                with httpx.Client(timeout=10, trust_env=False) as client:
+                    resp = client.get(
+                        alist["url"].rstrip("/") + "/api/admin/storage/list",
+                        headers={"Authorization": alist["token"]},
+                    )
+                    resp.raise_for_status()
+                obj = resp.json()
+                if isinstance(obj, dict) and obj.get("code") == 200 and isinstance(obj.get("data"), list):
+                    for storage in obj["data"]:
+                        if not isinstance(storage, dict) or str(storage.get("driver") or "").lower() != "quark":
+                            continue
+                        addition = storage.get("addition")
+                        if isinstance(addition, str):
+                            try:
+                                addition = json.loads(addition)
+                            except (ValueError, json.JSONDecodeError):
+                                continue
+                        if isinstance(addition, dict):
+                            cookie = str(addition.get("cookie") or "").strip()
+                            if cookie:
+                                live = cookie
+                                break
+                if not live:
+                    LOGGER.warning(f"{LOG_PREFIX} action=get_quark_cookie result=no_quark_storage")
+            except Exception as exc:
+                LOGGER.warning(
+                    f"{LOG_PREFIX} action=get_quark_cookie result=alist_failed reason={type(exc).__name__}"
+                )
+        cookie = live or self._decrypt_setting("quark_cookie")
+        with self._quark_cookie_lock:
+            self._quark_cookie_cache = (time.time(), cookie)
+        return cookie
 
     def has_remote_password(self) -> bool:
         return bool(self.get_setting("remote_password_hash", ""))

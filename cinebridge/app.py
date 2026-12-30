@@ -453,8 +453,30 @@ class AlistFsRenameBody(Model):
     name: str = Field(min_length=1, max_length=255)
 
 
+class AlistPipelineConfigBody(Model):
+    """AList 自动转存链路配置请求体。"""
+
+    ta_search_api_key: str = Field(default="", max_length=512)
+    clear_ta_search_api_key: bool = False
+    ta_search_page: int = Field(default=1, ge=1, le=5)
+    llm_base_url: str = Field(default="", max_length=500)
+    llm_api_key: str = Field(default="", max_length=512)
+    clear_llm_api_key: bool = False
+    llm_model: str = Field(default="", max_length=120)
+    quark_cookie: str = Field(default="", max_length=8192)
+    clear_quark_cookie: bool = False
+    quark_root: str = Field(default="/", max_length=500)
+
+
+class AlistPipelineRunBody(Model):
+    """手动执行单条影片自动转存链路的请求体。"""
+
+    title: str = Field(min_length=1, max_length=200)
+    year: int | None = None
+
+
 class CueModeBody(Model):
-    mode: Literal["115", "magnet"]
+    mode: Literal["115", "magnet", "alist"]
     setup_done: bool = True
 
 
@@ -1455,11 +1477,13 @@ def create_app(
                     sub["auto_download"] = True
                     sub["downloader_id"] = drive["id"]
                     promote_drive_id = drive["id"]
-                elif body.mode == "magnet":
+                elif body.mode in ("magnet", "alist"):
                     sub["auto_download"] = False
                 store.save_subscription(sub)
         if promote_drive_id:
             engine.promote_ready_magnets_to_drive(promote_drive_id)
+            engine.trigger_search_async()
+        if body.mode == "alist":
             engine.trigger_search_async()
         return cue_state(request)
 
@@ -1922,6 +1946,91 @@ def create_app(
         finally:
             _close_alist_fs_client(client)
 
+    @app.get("/api/alist/pipeline/config")
+    def alist_pipeline_config():
+        """获取脱敏后的 AList 自动转存链路配置。"""
+        if is_demo:
+            return {
+                "demo_mode": True,
+                "ta_search_page": 1,
+                "llm_base_url": "",
+                "llm_model": "",
+                "quark_root": "/",
+                "has_ta_search_api_key": False,
+                "has_llm_api_key": False,
+                "has_quark_cookie": False,
+                "configured": False,
+            }
+        return {"demo_mode": False, **store.get_alist_pipeline_config(private=False)}
+
+    @app.post("/api/alist/pipeline/config")
+    def alist_pipeline_config_save(body: AlistPipelineConfigBody):
+        """保存 TA 搜、模型与夸克配置，所有凭据字段加密落库。"""
+        _guard_demo()
+        return store.save_alist_pipeline_config(
+            ta_search_api_key=body.ta_search_api_key,
+            clear_ta_search_api_key=body.clear_ta_search_api_key,
+            ta_search_page=body.ta_search_page,
+            llm_base_url=body.llm_base_url,
+            llm_api_key=body.llm_api_key,
+            clear_llm_api_key=body.clear_llm_api_key,
+            llm_model=body.llm_model,
+            quark_cookie=body.quark_cookie,
+            clear_quark_cookie=body.clear_quark_cookie,
+            quark_root=body.quark_root,
+        )
+
+    @app.post("/api/alist/pipeline/test")
+    def alist_pipeline_test():
+        """测试 TA 搜、模型接口与夸克 Cookie 连通性，绝不回传凭据。"""
+        _guard_demo()
+        cfg = store.get_alist_pipeline_config(private=True)
+        result = {"ta_search": "未配置", "llm": "未配置", "quark": "未配置"}
+        if cfg["ta_search_api_key"]:
+            from .ta_search import TASearchClient
+
+            client = TASearchClient(cfg["ta_search_api_key"], subject_id="config-test")
+            try:
+                res = client.search("__cue_connectivity_check__", platform="quark", page=1, page_size=1)
+                result["ta_search"] = f"可用（本次返回 {len(res['items'])} 条，剩余 {res['usage'].get('remainingPages', '-')} 页）"
+            except Exception as exc:
+                result["ta_search"] = str(exc) if is_safe_user_error(exc) else "连接失败"
+            finally:
+                client.close()
+        if cfg["llm_base_url"] and cfg["llm_api_key"] and cfg["llm_model"]:
+            from .llm_judge import LLMJudge
+
+            judge = LLMJudge(cfg["llm_base_url"], cfg["llm_api_key"], cfg["llm_model"], subject_id="config-test")
+            try:
+                reply = judge._call([{"role": "user", "content": "只回复 OK"}], False)
+                result["llm"] = "可用" if reply.strip() else "返回为空"
+            except Exception as exc:
+                result["llm"] = str(exc) if is_safe_user_error(exc) else "连接失败"
+        cookie = store.get_quark_cookie()
+        if cookie:
+            from .quark import QuarkClient
+
+            quark = QuarkClient(cookie, subject_id="config-test")
+            try:
+                quark.list_files("0")
+                result["quark"] = "可用"
+            except Exception as exc:
+                result["quark"] = str(exc) if is_safe_user_error(exc) else "连接失败"
+        else:
+            result["quark"] = "未获取到 Cookie（请配置 AList 夸克驱动或手填 Cookie）"
+        result["ok"] = result["ta_search"].startswith("可用") and result["quark"] == "可用"
+        return result
+
+    @app.post("/api/alist/pipeline/run")
+    def alist_pipeline_run(body: AlistPipelineRunBody):
+        """手动执行单条影片的 TA 搜 → 模型判定 → 夸克转存链路。"""
+        _guard_demo()
+        try:
+            return {"ok": True, **engine.run_alist_pipeline(body.title, body.year)}
+        except Exception as exc:
+            msg = str(exc) if is_safe_user_error(exc) else "AList 自动转存失败，请检查服务配置"
+            return {"ok": False, "error": msg}
+
     @app.get("/api/diagnostics")
     def diagnostics():
         if is_demo:
@@ -1936,6 +2045,7 @@ def create_app(
                 "worker_error": "",
                 "recent_events": [],
                 "alist_fs_configured": False,
+                "alist_pipeline_configured": False,
             }
         conns = store.connections()
         return {
@@ -1943,6 +2053,7 @@ def create_app(
             "version": __version__,
             "mode": store.get_setting("mode", ""),
             "alist_fs_configured": bool(store.get_alist_fs_config()["configured"]),
+            "alist_pipeline_configured": bool(store.get_alist_pipeline_config()["configured"]),
             "connections": [
                 {
                     "kind": c["kind"],

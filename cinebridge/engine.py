@@ -1,6 +1,7 @@
 import contextlib
 import inspect
 import json
+import logging
 import os
 import re
 import threading
@@ -20,11 +21,26 @@ from .connectors import (
     safe_poster_url,
 )
 from .core import is_safe_user_error, normalize_magnet
+from .llm_judge import LLMError, LLMJudge, fallback_decision, flatten_files
 from .p115 import P115AuthError, P115Direct
+from .quark import QuarkClient, QuarkError, extract_share_url
+from .ta_search import TASearchClient, TASearchError
 
 DRIVE_KINDS = ("p115", "cd2")
+ALIST_MODE = "alist"
+ALIST_LOG_PREFIX = "【AList转存】"
+LOGGER = logging.getLogger(__name__)
+MAX_FILE_TREE_LOOKUPS = 6
 DEFAULT_PUBLIC_GATEWAY = "https://cue-api.nyork.cn"
 BUILTIN_SOURCE_ID = "builtin-gateway"
+
+
+def _clean_search_title(title: str) -> str:
+    """提取适合 TA 搜的核心片名，避免拼接年份或画质词影响命中。"""
+    text = str(title or "").strip()
+    text = re.sub(r"\s*[\(（]\s*(19|20)\d{2}\s*[\)）]\s*", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:120]
 
 
 def _default_downloader(connection):
@@ -82,6 +98,9 @@ class Engine:
     def search(self, query):
         results = self.store.imported_resources(query)
         errors = []
+        if self.store.get_setting("mode", "") == ALIST_MODE:
+            # AList 模式只走 TA 搜开放接口，不返回磁力检索源结果
+            return {"items": results, "errors": errors}
         active_sources = [
             c
             for c in self.store.connections(private=True)
@@ -635,6 +654,138 @@ class Engine:
             self.wake()
         return promoted
 
+    def run_alist_pipeline(self, title, year=None, subject_id="", watchlist_id=""):
+        """执行 AList 模式链路：TA 搜一页 → 模型择优命名 → 夸克网盘转存。"""
+        cfg = self.store.get_alist_pipeline_config(private=True)
+        if not cfg["ta_search_api_key"]:
+            raise TASearchError("请先在 Cue 设置中配置 TA 搜 API Key")
+        if not self.store.get_quark_cookie():
+            raise QuarkError("未获取到夸克网盘 Cookie，请在 AList 配置夸克驱动或在 Cue 设置中填写")
+        subject = str(subject_id or watchlist_id or "")
+        query = _clean_search_title(title)
+        tas = TASearchClient(cfg["ta_search_api_key"], subject_id=subject)
+        candidates: list[dict] = []
+        request_id = ""
+        try:
+            search_res = tas.search(query, platform="quark", page=cfg["ta_search_page"], page_size=20)
+            request_id = search_res.get("requestId") or ""
+            for idx, item in enumerate(search_res["items"]):
+                if not isinstance(item, dict):
+                    continue
+                links = item.get("links") if isinstance(item.get("links"), list) else []
+                link = next(
+                    (x for x in links if isinstance(x, dict) and str(x.get("platform")) == "quark" and x.get("url")),
+                    None,
+                )
+                if not link:
+                    continue
+                files: list[dict] = []
+                if len(candidates) < MAX_FILE_TREE_LOOKUPS:
+                    try:
+                        files = flatten_files(tas.resource_files(item.get("id")))
+                    except Exception as exc:
+                        LOGGER.warning(
+                            f"{ALIST_LOG_PREFIX} subject_id={subject or '-'} action=resource_files "
+                            f"resource_id={item.get('id')} result=skipped reason={type(exc).__name__}"
+                        )
+                candidates.append(
+                    {
+                        "index": len(candidates),
+                        "resource_id": str(item.get("id") or ""),
+                        "title": str(item.get("title") or ""),
+                        "updated_at": str(item.get("updatedAt") or ""),
+                        "share_url": str(link.get("url") or ""),
+                        "password": str(link.get("password") or ""),
+                        "files": files,
+                    }
+                )
+        finally:
+            tas.close()
+        if not candidates:
+            raise TASearchError("TA 搜未找到可转存的夸克网盘资源")
+        if cfg["llm_base_url"] and cfg["llm_api_key"] and cfg["llm_model"]:
+            judge = LLMJudge(
+                cfg["llm_base_url"],
+                cfg["llm_api_key"],
+                cfg["llm_model"],
+                subject_id=subject,
+                root=cfg["quark_root"],
+            )
+            decision = judge.judge(title, year, candidates)
+        else:
+            decision = fallback_decision(title, year, candidates, cfg["quark_root"])
+        pick = candidates[decision["pick_index"]]
+        quark = QuarkClient(lambda: self.store.get_quark_cookie(), subject_id=subject)
+        target_fid = quark.ensure_folder(decision["folder"], root=cfg["quark_root"])
+        pwd_id, passcode = extract_share_url(pick["share_url"], pick["password"])
+        stoken = quark.get_stoken(pwd_id, passcode)
+        share_files = quark.share_detail(pwd_id, stoken)
+        rename_map = decision.get("rename_map") or {}
+        selected = [
+            f for f in share_files if not f["dir"] and (not rename_map or f["name"] in rename_map)
+        ]
+        if not selected:
+            raise QuarkError("夸克分享中未找到可保存的视频文件")
+        task_id = quark.save_share(
+            pwd_id,
+            stoken,
+            [f["fid"] for f in selected],
+            [f["fid_token"] for f in selected],
+            target_fid,
+        )
+        quark.wait_task(task_id)
+        renamed = quark.rename_saved_files(target_fid, rename_map)
+        LOGGER.info(
+            f"{ALIST_LOG_PREFIX} subject_id={subject or '-'} action=pipeline_done "
+            f"watchlist_id={watchlist_id or '-'} requestId={request_id or '-'} "
+            f"folder={decision['folder']} saved={len(selected)} renamed={len(renamed)}"
+        )
+        return {
+            "status": "saved",
+            "title": title,
+            "query": query,
+            "folder": decision["folder"],
+            "saved_count": len(selected),
+            "renamed_files": renamed,
+            "decision": decision,
+            "request_id": request_id,
+        }
+
+    def _alist_search_waiting_inner(self):
+        """AList 模式下按豆瓣片单逐条执行 TA 搜与夸克转存。"""
+        now = time.time()
+        for item in self.store.watchlist():
+            if self.stop_event.is_set():
+                break
+            if item["status"] != "waiting" or now - item["last_search"] < 6 * 3600:
+                continue
+            sub = self.store.subscription(item["subscription_id"])
+            if not sub or not sub.get("enabled"):
+                continue
+            subject = str(item["subject_id"] or "")
+            try:
+                result = self.run_alist_pipeline(
+                    item["title"], item["year"], subject_id=subject, watchlist_id=item["id"]
+                )
+                with self.store.write_db() as db:
+                    db.execute(
+                        "UPDATE watchlist SET status='alist_saved',best_name=?,last_search=? WHERE id=? AND status='waiting'",
+                        (result["folder"], now, item["id"]),
+                    )
+                self.store.event(f"《{item['title']}》已转存至夸克网盘：{result['folder']}")
+            except Exception as exc:
+                msg = str(exc) if is_safe_user_error(exc) else "AList 自动转存失败，请检查服务配置"
+                with self.store.write_db() as db:
+                    db.execute(
+                        "UPDATE watchlist SET last_search=? WHERE id=? AND status='waiting'",
+                        (now - 6 * 3600 + 180, item["id"]),
+                    )
+                LOGGER.warning(
+                    f"{ALIST_LOG_PREFIX} subject_id={subject or '-'} action=pipeline_failed "
+                    f"watchlist_id={item['id']} reason={msg[:120]}"
+                )
+                self.store.event(f"《{item['title']}》自动转存失败：{msg}")
+
     def search_waiting(self):
         self._search_pending = True
         if not self._search_waiting_lock.acquire(blocking=False):
@@ -647,6 +798,9 @@ class Engine:
             self._search_waiting_lock.release()
 
     def _search_waiting_inner(self):
+        if self.store.get_setting("mode", "") == ALIST_MODE:
+            self._alist_search_waiting_inner()
+            return
         drive_conns = [c for c in self.store.connections() if c["kind"] in DRIVE_KINDS and c["enabled"]]
         drive_ids = {c["id"] for c in drive_conns}
         mode = self.store.get_setting("mode", "") or ("115" if drive_conns else "magnet")

@@ -1488,6 +1488,9 @@
       if (is115Mode && linkedTask?.status === "completed") {
         statusTone = "ok";
         statusMeta = "已入库 115";
+      } else if (w.status === "alist_saved") {
+        statusTone = "ok";
+        statusMeta = "已转存夸克";
       } else if (w.status === "ready_magnet" && w.best_magnet) {
         const rTag = formatRes(w.best_resolution);
         statusTone = "ok";
@@ -2724,6 +2727,8 @@
             badge = `<span class="badge blue">正在存 115</span>`;
             extraBtn = "";
           }
+        } else if (w.status === "alist_saved") {
+          badge = `<span class="badge ok">已转存夸克</span>`;
         } else if (w.status === "ready_magnet" && w.best_magnet) {
           const rTag = formatRes(w.best_resolution);
           badge = `<span class="badge ok">已找到${rTag ? ` ${rTag}` : "高清"}磁力</span>`;
@@ -3289,6 +3294,13 @@
       alistFsUrl: $("#alist-fs-url", dialogContent)?.value,
       alistFsToken: $("#alist-fs-token", dialogContent)?.value,
       alistFsRoot: $("#alist-fs-root", dialogContent)?.value,
+      taSearchApiKey: $("#ta-search-api-key", dialogContent)?.value,
+      taSearchPage: $("#ta-search-page", dialogContent)?.value,
+      llmBaseUrl: $("#llm-base-url", dialogContent)?.value,
+      llmApiKey: $("#llm-api-key", dialogContent)?.value,
+      llmModel: $("#llm-model", dialogContent)?.value,
+      quarkCookie: $("#quark-cookie", dialogContent)?.value,
+      quarkRoot: $("#quark-root", dialogContent)?.value,
     };
   }
 
@@ -3313,6 +3325,13 @@
       ["#alist-fs-url", snap.alistFsUrl],
       ["#alist-fs-token", snap.alistFsToken],
       ["#alist-fs-root", snap.alistFsRoot],
+      ["#ta-search-api-key", snap.taSearchApiKey],
+      ["#ta-search-page", snap.taSearchPage],
+      ["#llm-base-url", snap.llmBaseUrl],
+      ["#llm-api-key", snap.llmApiKey],
+      ["#llm-model", snap.llmModel],
+      ["#quark-cookie", snap.quarkCookie],
+      ["#quark-root", snap.quarkRoot],
     ];
     for (const [sel, val] of pairs) {
       if (val !== undefined) {
@@ -3374,6 +3393,35 @@
       renderAlistFsPanel();
     } catch {
       renderAlistFsPanel();
+    }
+  }
+
+  function applyAlistPipelineConfigToForm(cfg) {
+    if (!cfg) return;
+    const pairs = [
+      ["#ta-search-page", cfg.ta_search_page || 1],
+      ["#llm-base-url", cfg.llm_base_url || ""],
+      ["#llm-model", cfg.llm_model || ""],
+      ["#quark-root", cfg.quark_root || "/"],
+    ];
+    for (const [sel, val] of pairs) {
+      const el = $(sel);
+      if (el && !el.value.trim()) el.value = val;
+    }
+    const badge = $("#alist-pipeline-badge");
+    if (badge) {
+      badge.textContent = cfg.configured ? "已配置" : "未配置";
+      badge.classList.toggle("blue", Boolean(cfg.configured));
+    }
+  }
+
+  async function loadAlistPipelineConfig() {
+    if (state.data?.demo_mode) return;
+    try {
+      const cfg = await api("/api/alist/pipeline/config");
+      applyAlistPipelineConfigToForm(cfg);
+    } catch {
+      /* 配置未加载时保留表单默认状态 */
     }
   }
 
@@ -3481,6 +3529,7 @@
     }
     renderSettingsDialog({ openAdvanced });
     loadAlistFsConfig();
+    loadAlistPipelineConfig();
     if (!dialogEl.open) {
       dialogEl.classList.remove("closing");
       dialogEl.showModal();
@@ -3597,6 +3646,7 @@ volumes:
     const sub = d.douban;
     const drive = d.drive;
     const is115 = state.settingsMode === "115";
+    const isAlist = state.settingsMode === "alist";
     const rootVal = drive?.config?.root || "/Cue影音";
     const sources = (d.connections || []).filter((c) => c.kind !== "p115" && c.kind !== "cd2");
     const cd2s = (d.connections || []).filter((c) => c.kind === "cd2");
@@ -3638,6 +3688,56 @@ volumes:
               <button type="button" class="primary btn-sm" data-action="qr-start" data-scope="settings">扫码绑定 115</button>
             </div>
             <div id="qr-slot">${state.qrScope === "settings" ? renderQrBlockHtml() : ""}</div>
+          </div>
+        `
+      : isAlist
+      ? `
+          <div class="mode-panel">
+            <p class="step-desc">AList 自动转存模式：豆瓣监测 → TA 搜一页（夸克）→ 模型择优与 Jellyfin 命名 → 转存至夸克网盘；不再使用磁力检索源。</p>
+            <div class="sub-block" style="margin-top:10px;">
+              <div class="setting-head">
+                <h4>AList 连接（用于实时读取夸克驱动 Cookie）</h4>
+                <span id="alist-fs-badge" class="badge ${state.alistFs.config?.configured ? "blue" : ""}">${
+                  state.alistFs.config?.configured ? "已配置" : "未配置"
+                }</span>
+              </div>
+              <p class="help" style="margin-top:0;">填写 AList 暴露地址与访问令牌，可读取/写入 AList 文件；令牌经本地密钥加密保存，不会回传前端或写入日志。</p>
+              <form id="alist-fs-form" class="stack">
+                <input id="alist-fs-url" class="input" type="url" placeholder="http://192.168.x.x:5244 或 https://alist.example.com" aria-label="AList 暴露地址" />
+                <input id="alist-fs-token" class="input" type="password" autocomplete="off" placeholder="AList 访问令牌（留空表示保持原令牌）" aria-label="AList 访问令牌" />
+                <input id="alist-fs-root" class="input" type="text" value="/" placeholder="允许操作的根目录，默认 /" aria-label="AList 根目录" />
+                <div class="btn-row">
+                  <button type="submit" class="primary btn-sm">保存 AList 配置</button>
+                  <button type="button" class="ghost btn-sm" data-action="alist-fs-test">测试连接</button>
+                </div>
+              </form>
+              <div id="alist-fs-panel" class="sub-block" style="margin-top:12px;">${renderAlistFsPanelHtml()}</div>
+            </div>
+            <div class="sub-block" style="margin-top:12px;">
+              <div class="setting-head">
+                <h4>TA 搜 · 模型判定 · 夸克转存</h4>
+                <span id="alist-pipeline-badge" class="badge">未配置</span>
+              </div>
+              <p class="help" style="margin-top:0;">TA 搜 API Key 在 https://so.ataw.top/me/open-search 创建；模型需兼容 OpenAI Chat Completions，用于判定影片类型、画质与 Jellyfin 规范命名；夸克 Cookie 留空则实时从 AList 夸克驱动读取。</p>
+              <form id="alist-pipeline-form" class="stack">
+                <input id="ta-search-api-key" class="input" type="password" autocomplete="off" placeholder="TA 搜 API Key（留空表示保持原值）" aria-label="TA 搜 API Key" />
+                <input id="ta-search-page" class="input num" type="number" min="1" max="5" value="1" placeholder="每次自动任务查询页数，默认 1" aria-label="每次查询页数" />
+                <input id="llm-base-url" class="input" type="url" placeholder="模型 API Base URL，例如 https://api.deepseek.com/v1" aria-label="模型 API Base URL" />
+                <input id="llm-api-key" class="input" type="password" autocomplete="off" placeholder="模型 API Key（留空表示保持原值）" aria-label="模型 API Key" />
+                <input id="llm-model" class="input" type="text" placeholder="模型名称，例如 deepseek-chat" aria-label="模型名称" />
+                <input id="quark-cookie" class="input" type="password" autocomplete="off" placeholder="夸克 Cookie（留空则实时从 AList 夸克驱动读取）" aria-label="夸克 Cookie" />
+                <input id="quark-root" class="input" type="text" value="/" placeholder="夸克网盘目标根目录，默认 /" aria-label="夸克目标根目录" />
+                <div class="btn-row">
+                  <button type="submit" class="primary btn-sm">保存自动转存配置</button>
+                  <button type="button" class="ghost btn-sm" data-action="alist-pipeline-test">测试连通性</button>
+                </div>
+              </form>
+              <div class="input-row" style="margin-top:10px;">
+                <input id="alist-pipeline-title" class="input" type="text" placeholder="手动测试影片名，例如 沙丘" aria-label="手动测试影片名" />
+                <input id="alist-pipeline-year" class="input num" type="number" placeholder="年份" style="width:100px;" aria-label="影片年份" />
+                <button type="button" class="ghost btn-sm" data-action="alist-pipeline-run">立即转存</button>
+              </div>
+            </div>
           </div>
         `
       : `
@@ -3735,7 +3835,8 @@ volumes:
           </div>
           <div class="segmented" role="tablist" aria-label="影片去向">
             <button type="button" role="tab" aria-selected="${is115}" class="${is115 ? "active" : ""}" data-action="settings-mode" data-mode="115">115 网盘全自动</button>
-            <button type="button" role="tab" aria-selected="${!is115}" class="${!is115 ? "active" : ""}" data-action="settings-mode" data-mode="magnet">纯复制磁力</button>
+            <button type="button" role="tab" aria-selected="${isAlist}" class="${isAlist ? "active" : ""}" data-action="settings-mode" data-mode="alist">AList · 夸克转存</button>
+            <button type="button" role="tab" aria-selected="${!is115 && !isAlist}" class="${!is115 && !isAlist ? "active" : ""}" data-action="settings-mode" data-mode="magnet">纯复制磁力</button>
           </div>
           ${modeSection}
         </section>
@@ -3811,26 +3912,6 @@ volumes:
                 : ""
             }
           </form>
-        </section>
-
-        <section class="setting-group">
-          <div class="setting-head">
-            <h3 class="setting-title">AList 文件读写</h3>
-            <span id="alist-fs-badge" class="badge ${state.alistFs.config?.configured ? "blue" : ""}">${
-              state.alistFs.config?.configured ? "已配置" : "未配置"
-            }</span>
-          </div>
-          <p class="step-desc" style="margin-top:0;">填写 AList 暴露地址与访问令牌，Cue 即可读取、写入、建目录与删除 AList 文件；令牌经本地密钥加密保存，不会回传前端或写入日志。</p>
-          <form id="alist-fs-form" class="stack">
-            <input id="alist-fs-url" class="input" type="url" placeholder="http://192.168.x.x:5244 或 https://alist.example.com" aria-label="AList 暴露地址" />
-            <input id="alist-fs-token" class="input" type="password" autocomplete="off" placeholder="AList 访问令牌（留空表示保持原令牌）" aria-label="AList 访问令牌" />
-            <input id="alist-fs-root" class="input" type="text" value="/" placeholder="允许操作的根目录，默认 /" aria-label="AList 根目录" />
-            <div class="btn-row">
-              <button type="submit" class="primary btn-sm">保存 AList 配置</button>
-              <button type="button" class="ghost btn-sm" data-action="alist-fs-test">测试连接</button>
-            </div>
-          </form>
-          <div id="alist-fs-panel" class="sub-block" style="margin-top:12px;">${renderAlistFsPanelHtml()}</div>
         </section>
 
         <details class="advanced-drawer" ${openAdvanced ? "open" : ""}>
@@ -4448,6 +4529,11 @@ volumes:
             await loadState({ silent: true });
             refreshLiveSurfaces();
             showToast("已切换为纯复制磁力模式");
+          } else if (state.settingsMode === "alist" && state.data?.mode !== "alist") {
+            await api("/api/cue/mode", { method: "POST", body: { mode: "alist", setup_done: true } });
+            await loadState({ silent: true });
+            refreshLiveSurfaces();
+            showToast("已切换为 AList 夸克自动转存模式");
           }
           if (dialogEl.open && !state.dialogClosing) renderSettingsDialog({ preserveDrafts: true });
         } finally {
@@ -4935,6 +5021,74 @@ volumes:
       showToast("AList 配置已加密保存");
     } catch (err) {
       showToast(sanitizeUserErrorMessage(err, "AList 配置保存失败"));
+    } finally {
+      if (btn?.isConnected) btn.disabled = false;
+    }
+  });
+
+  document.addEventListener("submit", async (e) => {
+    const form = e.target;
+    if (form?.id !== "alist-pipeline-form") return;
+    e.preventDefault();
+    const btn = form.querySelector('[type="submit"]');
+    if (btn?.disabled) return;
+    if (btn) btn.disabled = true;
+    try {
+      const saved = await api("/api/alist/pipeline/config", {
+        method: "POST",
+        body: {
+          ta_search_api_key: $("#ta-search-api-key")?.value || "",
+          ta_search_page: Number($("#ta-search-page")?.value || 1),
+          llm_base_url: $("#llm-base-url")?.value || "",
+          llm_api_key: $("#llm-api-key")?.value || "",
+          llm_model: $("#llm-model")?.value || "",
+          quark_cookie: $("#quark-cookie")?.value || "",
+          quark_root: $("#quark-root")?.value || "/",
+        },
+      });
+      $("#ta-search-api-key").value = "";
+      $("#llm-api-key").value = "";
+      $("#quark-cookie").value = "";
+      applyAlistPipelineConfigToForm(saved);
+      showToast("自动转存配置已加密保存");
+    } catch (err) {
+      showToast(sanitizeUserErrorMessage(err, "自动转存配置保存失败"));
+    } finally {
+      if (btn?.isConnected) btn.disabled = false;
+    }
+  });
+
+  document.addEventListener("click", async (e) => {
+    const btn = e.target.closest?.("[data-action='alist-pipeline-test'], [data-action='alist-pipeline-run']");
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.action;
+    if (btn) btn.disabled = true;
+    try {
+      if (action === "alist-pipeline-test") {
+        const res = await api("/api/alist/pipeline/test", { method: "POST" });
+        showToast(`TA 搜：${res.ta_search}｜模型：${res.llm}｜夸克：${res.quark}`);
+      } else if (action === "alist-pipeline-run") {
+        const title = ($("#alist-pipeline-title")?.value || "").trim();
+        if (!title) {
+          showToast("请先填写要转存的影片名");
+          return;
+        }
+        const yearRaw = ($("#alist-pipeline-year")?.value || "").trim();
+        const year = yearRaw ? Number(yearRaw) : null;
+        const res = await api("/api/alist/pipeline/run", {
+          method: "POST",
+          body: { title, year: Number.isFinite(year) ? year : null },
+        });
+        if (res.ok) {
+          showToast(`已转存 ${res.saved_count} 个文件至 ${res.folder}`);
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+        } else {
+          showToast(sanitizeUserErrorMessage(res.error || "转存失败", "AList 自动转存失败"));
+        }
+      }
+    } catch (err) {
+      showToast(sanitizeUserErrorMessage(err, "AList 自动转存操作失败"));
     } finally {
       if (btn?.isConnected) btn.disabled = false;
     }
