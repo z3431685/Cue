@@ -117,7 +117,7 @@ irm https://cue.mukicheung.com/install.ps1 | iex
 ```yaml
 services:
   cue:
-    image: cue.mukicheung.com/mukicheung/cue:latest
+    image: zrcrigel/cue:2.1.0-alist
     container_name: cue
     restart: unless-stopped
     ports:
@@ -142,10 +142,10 @@ docker run -d \
   -p 8766:8766 \
   -e TZ=Asia/Shanghai \
   -v cue-data:/data \
-  cue.mukicheung.com/mukicheung/cue:latest
+  zrcrigel/cue:2.1.0-alist
 ```
 
-> 海外网络也可将镜像地址替换为 `ghcr.io/mukicheung/cue:latest`。启动后浏览器访问 `http://你的设备局域网IP:8766`（本机访问 `http://127.0.0.1:8766`）。
+> 如需跟随开发版本可将标签换为 `zrcrigel/cue:dev`，或使用 GHCR 镜像 `ghcr.io/z3431685/cue:2.1.0-alist`。启动后浏览器访问 `http://你的设备局域网IP:8766`（本机访问 `http://127.0.0.1:8766`）。
 
 ---
 
