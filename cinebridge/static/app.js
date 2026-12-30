@@ -3722,17 +3722,26 @@ volumes:
                   state.alistFs.config?.configured ? "已配置" : "未配置"
                 }</span>
               </div>
-              <p class="help" style="margin-top:0;">填写 AList 暴露地址与访问令牌，可读取/写入 AList 文件；令牌经本地密钥加密保存，不会回传前端或写入日志。</p>
+              <p class="help" style="margin-top:0;">填写 AList 暴露地址与访问令牌即可，转存链路仅用其实时读取夸克驱动 Cookie；令牌经本地密钥加密保存，不会回传前端或写入日志。</p>
               <form id="alist-fs-form" class="stack">
                 <input id="alist-fs-url" class="input" type="url" placeholder="http://192.168.x.x:5244 或 https://alist.example.com" aria-label="AList 暴露地址" />
                 <input id="alist-fs-token" class="input" type="password" autocomplete="off" placeholder="AList 访问令牌（留空表示保持原令牌）" aria-label="AList 访问令牌" />
-                <input id="alist-fs-root" class="input" type="text" value="/" placeholder="允许操作的根目录，默认 /" aria-label="AList 根目录" />
+                <details class="advanced-drawer">
+                  <summary>AList 文件浏览根目录（仅用于浏览，不影响转存）</summary>
+                  <div class="advanced-body">
+                    <input id="alist-fs-root" class="input" type="text" value="/" placeholder="仅用于浏览 AList 文件的根目录，默认 /" aria-label="AList 文件浏览根目录" />
+                    <p class="help" style="margin:0;">仅限制下方 AList 文件浏览范围；自动转存只使用上方地址与令牌读取夸克 Cookie，与此目录无关。</p>
+                  </div>
+                </details>
                 <div class="btn-row">
                   <button type="submit" class="primary btn-sm">保存 AList 配置</button>
                   <button type="button" class="ghost btn-sm" data-action="alist-fs-test">测试连接</button>
                 </div>
               </form>
-              <div id="alist-fs-panel" class="sub-block" style="margin-top:12px;">${renderAlistFsPanelHtml()}</div>
+              <details class="advanced-drawer" style="margin-top:12px;">
+                <summary>AList 文件浏览（仅用于浏览，不影响转存）</summary>
+                <div id="alist-fs-panel" class="advanced-body">${renderAlistFsPanelHtml()}</div>
+              </details>
             </div>
             <div class="sub-block" style="margin-top:12px;">
               <div class="setting-head">
