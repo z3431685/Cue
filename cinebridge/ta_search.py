@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .connectors import pooled_client
+from .connectors import pooled_client, proxied_client
 
 LOGGER = logging.getLogger(__name__)
 LOG_PREFIX = "【TA搜检索】"
@@ -38,20 +38,24 @@ def _log(level: str, subject_id: str, action: str, detail: str = "") -> None:
 class TASearchClient:
     """TA 搜 REST 开放接口封装，仅读取搜索结果与分享文件目录树。"""
 
-    def __init__(self, api_key: str, http=None, base_url: str = API_BASE, subject_id: str = ""):
-        """初始化客户端，API Key 仅保存在实例内存中。"""
+    def __init__(
+        self, api_key: str, http=None, base_url: str = API_BASE, subject_id: str = "", proxy_url: str = ""
+    ):
+        """初始化客户端，API Key 与代理地址仅保存在实例内存中。"""
         key = str(api_key or "").strip()
         if key.lower().startswith("bearer "):
             key = key[7:].strip()
         if not key:
             raise TASearchError("请先在 Cue 设置中填写 TA 搜 API Key")
         self.api_key = key
-        self.http = http or pooled_client()
+        self.http = http or (proxied_client(proxy_url) if proxy_url else pooled_client())
         self.base_url = str(base_url or API_BASE).strip().rstrip("/")
         parsed = urlsplit(self.base_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise TASearchError("TA 搜接口地址无效")
         self.subject_id = str(subject_id or "")
+        if proxy_url:
+            _log("info", self.subject_id, "init", "proxy=enabled")
 
     def close(self) -> None:
         """释放客户端持有的 HTTP 资源。"""

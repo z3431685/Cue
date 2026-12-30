@@ -89,34 +89,104 @@ def _clean_title(raw: str) -> str:
     return re.sub(r'[\\/:*?"<>|]', "", str(raw or "").strip())[:120] or "未命名"
 
 
-def fallback_decision(title: str, year: int | None, candidates: list[dict], root: str = "/") -> dict:
-    """模型不可用时的规则降级：按画质关键词择优并生成安全 Jellyfin 目录与文件名。"""
+def parse_episode_number(name: str) -> int | None:
+    """从规范或常见文件名中提取集号，仅识别 SxxEyy、第N集、Eyy 等明确模式。"""
+    text = str(name or "")
+    match = re.search(r"S\d{1,2}E(\d{1,3})", text, re.I)
+    if match:
+        return int(match.group(1))
+    match = re.search(r"(?:第\s*|EP?\.?\s*)(\d{1,3})\s*集", text, re.I)
+    if match:
+        return int(match.group(1))
+    match = re.search(r"(?<![A-Za-z0-9])E(\d{1,3})(?![0-9])", text, re.I)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def fallback_decision(
+    title: str,
+    year: int | None,
+    candidates: list[dict],
+    root: str = "/",
+    mode: str = "create",
+    existing_info: dict | None = None,
+) -> dict:
+    """模型不可用时的规则降级：按画质关键词择优；补齐模式只保留缺失集文件。"""
     if not candidates:
         raise LLMError("没有可用于判定的影视资源")
     base = normalize_quark_path(root, "/").rstrip("/")
-    best = max(
-        candidates,
-        key=lambda c: _quality_score(
-            " ".join(
-                [str(c.get("title") or "")]
-                + [str(f.get("name") or "") for f in (c.get("files") or [])[:40]]
-            )
-        ),
-    )
+    info = existing_info or {}
+    existing_episodes = {int(x) for x in (info.get("existing_episodes") or [])}
+    missing_episodes = {int(x) for x in (info.get("missing_episodes") or [])}
+    supplement = mode == "supplement"
+
+    def _new_files(candidate: dict) -> list[dict]:
+        files = [
+            f
+            for f in (candidate.get("files") or [])
+            if str(f.get("name") or "").lower().endswith((VIDEO_EXTS + SUB_EXTS))
+        ]
+        if not supplement:
+            return files
+        kept = []
+        existing_names = {str(x) for x in (info.get("existing_files") or [])}
+        for f in files:
+            name = str(f.get("name") or "")
+            if name in existing_names:
+                continue
+            ep = parse_episode_number(name)
+            if ep is not None:
+                if ep in existing_episodes:
+                    continue
+                if missing_episodes and ep not in missing_episodes:
+                    continue
+            kept.append(f)
+        return kept
+
+    def _score(candidate: dict) -> int:
+        text = " ".join(
+            [str(candidate.get("title") or "")]
+            + [str(f.get("name") or "") for f in _new_files(candidate)[:40]]
+        )
+        return _quality_score(text) + len(_new_files(candidate)) * 2
+
+    best = max(candidates, key=_score)
+    best_files = _new_files(best)
+    if supplement and not best_files:
+        return {
+            "skip": True,
+            "pick_index": -1,
+            "media_type": "tv",
+            "title": _clean_title(title or best.get("title") or "未命名"),
+            "year": year,
+            "folder": str(info.get("folder") or ""),
+            "quality": "",
+            "rename_map": {},
+            "reason": "补齐模式下未发现可补充的新集数",
+            "fallback": True,
+        }
     main_title = _clean_title(title or best.get("title") or "未命名")
     year_text = f" ({year})" if year else ""
-    files = [f for f in (best.get("files") or []) if str(f.get("name") or "").lower().endswith((VIDEO_EXTS + SUB_EXTS))]
+    files = best_files
     videos = [f for f in files if str(f.get("name") or "").lower().endswith(VIDEO_EXTS)]
     quality = "4K" if _quality_score(str(best.get("title") or "")) >= 40 else "1080P"
     is_tv = bool(re.search(r"(S\d{1,2}E\d{1,2}|第\d+集|\d{1,2}集全|Season\s*\d+)", " ".join(f["name"] for f in files), re.I))
     if is_tv:
-        folder = f"{base}/电视剧/{main_title}{year_text}/Season 01"
+        folder = str(info.get("folder") or "") if supplement else f"{base}/电视剧/{main_title}{year_text}/Season 01"
         name_map = {}
-        for idx, item in enumerate(videos, 1):
+        for item in videos:
+            ep = parse_episode_number(item["name"]) or (len(name_map) + 1)
             ext = item["name"].rsplit(".", 1)[-1].lower()
-            name_map[item["name"]] = f"{main_title}{year_text} - S01E{idx:02d}.{ext}"
+            name_map[item["name"]] = f"{main_title}{year_text} - S01E{ep:02d}.{ext}"
+        for item in files:
+            if item["name"].lower().endswith(SUB_EXTS) and item["name"] not in name_map:
+                ep = parse_episode_number(item["name"]) or 1
+                name_map[item["name"]] = (
+                    f"{main_title}{year_text} - S01E{ep:02d}.{item['name'].rsplit('.', 1)[-1].lower()}"
+                )
     else:
-        folder = f"{base}/电影/{main_title}{year_text} [{quality}]"
+        folder = str(info.get("folder") or "") if supplement else f"{base}/电影/{main_title}{year_text} [{quality}]"
         name_map = {}
         for item in videos[:1]:
             ext = item["name"].rsplit(".", 1)[-1].lower()
@@ -125,6 +195,7 @@ def fallback_decision(title: str, year: int | None, candidates: list[dict], root
             if item["name"].lower().endswith(SUB_EXTS) and item["name"] not in name_map:
                 name_map[item["name"]] = f"{main_title}{year_text} [{quality}].{item['name'].rsplit('.', 1)[-1].lower()}"
     return {
+        "skip": False,
         "media_type": "tv" if is_tv else "movie",
         "title": main_title,
         "year": year,
@@ -156,7 +227,9 @@ def _parse_json_object(text: str) -> dict:
     return obj
 
 
-def _validate_decision(obj: dict, title: str, year: int | None, candidates: list[dict], root: str) -> dict:
+def _validate_decision(
+    obj: dict, title: str, year: int | None, candidates: list[dict], root: str, allow_skip: bool = False
+) -> dict:
     """严格校验模型输出并限制目录与文件名在安全范围内。"""
     media_type = str(obj.get("media_type") or "movie").strip().lower()
     if media_type not in VALID_MEDIA_TYPES:
@@ -165,6 +238,19 @@ def _validate_decision(obj: dict, title: str, year: int | None, candidates: list
         pick_index = int(obj.get("pick_index", 0))
     except (TypeError, ValueError):
         raise LLMError("模型返回的资源序号无效") from None
+    if allow_skip and pick_index == -1:
+        return {
+            "skip": True,
+            "pick_index": -1,
+            "media_type": media_type,
+            "title": _clean_title(obj.get("title") or title),
+            "year": year,
+            "folder": "",
+            "quality": "",
+            "rename_map": {},
+            "reason": str(obj.get("reason") or "无需补齐")[:300],
+            "fallback": False,
+        }
     if not 0 <= pick_index < len(candidates):
         raise LLMError("模型返回的资源序号超出候选范围")
     folder = normalize_quark_path(str(obj.get("folder") or "").strip(), root)
@@ -198,7 +284,13 @@ def _validate_decision(obj: dict, title: str, year: int | None, candidates: list
                 out_year = parsed_year
         except (TypeError, ValueError):
             pass
+    try:
+        total_episodes = max(0, min(500, int(obj.get("total_episodes") or 0)))
+    except (TypeError, ValueError):
+        total_episodes = 0
+    is_finished = 1 if str(obj.get("is_finished") or "").lower() in ("true", "1", "yes") else 0
     return {
+        "skip": False,
         "media_type": media_type,
         "title": _clean_title(obj.get("title") or title),
         "year": out_year,
@@ -206,6 +298,8 @@ def _validate_decision(obj: dict, title: str, year: int | None, candidates: list
         "folder": folder,
         "quality": str(obj.get("quality") or "")[:40],
         "rename_map": name_map,
+        "total_episodes": total_episodes,
+        "is_finished": is_finished,
         "reason": str(obj.get("reason") or "")[:300],
         "fallback": False,
     }
@@ -214,7 +308,17 @@ def _validate_decision(obj: dict, title: str, year: int | None, candidates: list
 class LLMJudge:
     """OpenAI 兼容模型客户端，用于影视类型/画质择优与 Jellyfin 规范命名。"""
 
-    def __init__(self, base_url: str, api_key: str, model: str, http=None, subject_id: str = "", root: str = "/"):
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        http=None,
+        subject_id: str = "",
+        root: str = "/",
+        mode: str = "create",
+        existing_info: dict | None = None,
+    ):
         """初始化模型客户端，API Key 仅保存在实例内存中。"""
         key = str(api_key or "").strip()
         if key.lower().startswith("bearer "):
@@ -232,6 +336,8 @@ class LLMJudge:
         self.http = http or pooled_client()
         self.subject_id = str(subject_id or "")
         self.root = normalize_quark_path(root, "/")
+        self.mode = "supplement" if mode == "supplement" else "create"
+        self.existing_info = existing_info or {}
 
     def _endpoint(self) -> str:
         return self.base_url if self.base_url.endswith("/chat/completions") else self.base_url + "/chat/completions"
@@ -285,29 +391,46 @@ class LLMJudge:
             "电视剧为 /电视剧/{剧名} ({年份})/Season {两位季号}。\n"
             "命名规范：电影为 {片名} ({年份}) [{画质}].{原扩展名}；"
             "电视剧为 {剧名} ({年份}) - S{季号}E{集号}.{原扩展名}；字幕文件保持同主名。\n"
-            "输出字段：media_type(movie|tv), title, year, pick_index(整数), "
+            "输出字段：skip(布尔), media_type(movie|tv), title, year, pick_index(整数), "
             "folder(以输入 root 为前缀的绝对路径，不得越界), "
-            "quality, rename_map(原始文件名为键、规范文件名为值的对象), reason(不超过80字)。"
+            "quality, total_episodes(整数，未知填0), is_finished(布尔), "
+            "rename_map(原始文件名为键、规范文件名为值的对象), reason(不超过80字)。"
             "rename_map 的键必须精确来自候选 files[].name，扩展名保持不变，禁止路径穿越与非法字符。"
         )
-        user = json.dumps(
-            {"douban_title": title, "douban_year": year, "root": self.root, "candidates": compact},
-            ensure_ascii=False,
-        )
+        if self.mode == "supplement":
+            system += (
+                "\n当前是补齐模式（supplement）：该影片已由 Cue 入库，已保存文件与集数见 existing_files、"
+                "existing_episodes，缺失集号见 missing_episodes（空表示未知）。"
+                "只允许选择能补齐缺失集号的候选，rename_map 只保留缺失集对应的文件，已存在集号不得重复保存；"
+                "若所有候选都没有可补充的新集，输出 skip=true、pick_index=-1、rename_map={}。"
+            )
+        payload = {
+            "douban_title": title,
+            "douban_year": year,
+            "root": self.root,
+            "mode": self.mode,
+            "candidates": compact,
+        }
+        if self.mode == "supplement":
+            payload["existing_info"] = self.existing_info
+        user = json.dumps(payload, ensure_ascii=False)
         try:
             raw = self._call(
                 [{"role": "system", "content": system}, {"role": "user", "content": user}],
                 True,
             )
-            decision = _validate_decision(_parse_json_object(raw), title, year, candidates, self.root)
+            decision = _validate_decision(
+                _parse_json_object(raw), title, year, candidates, self.root, allow_skip=self.mode == "supplement"
+            )
             _log(
                 "info",
                 self.subject_id,
                 "judge",
+                f"mode={self.mode} skip={int(decision.get('skip', False))} "
                 f"media_type={decision['media_type']} pick_index={decision['pick_index']} "
-                f"quality={decision['quality'] or '-'} folder={decision['folder']}",
+                f"quality={decision['quality'] or '-'} folder={decision['folder'] or '-'}",
             )
             return decision
         except (LLMError, QuarkError, ValueError) as exc:
             _log("warning", self.subject_id, "judge", f"result=fallback reason={str(exc)[:120]}")
-            return fallback_decision(title, year, candidates, self.root)
+            return fallback_decision(title, year, candidates, self.root, self.mode, self.existing_info)

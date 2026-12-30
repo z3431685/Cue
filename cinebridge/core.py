@@ -24,7 +24,13 @@ from cryptography.fernet import Fernet, InvalidToken
 
 LOGGER = logging.getLogger(__name__)
 LOG_PREFIX = "【AList转存】"
+LIBRARY_LOG_PREFIX = "【Cue片库】"
 VIEWER_IP_CTX: contextvars.ContextVar[str] = contextvars.ContextVar("cue_viewer_ip", default="")
+
+
+def _normalize_lib_title(raw: str) -> str:
+    """规整片名用于 Cue 片库去重匹配，去掉空白与标点差异。"""
+    return re.sub(r"[\s\-_:：·•（）()\[\]【】.,，。/\\]+", "", str(raw or "").lower())
 _TRUSTED_V4_NETS = (
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("10.0.0.0/8"),
@@ -470,6 +476,21 @@ class Store:
                 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,
                   created REAL NOT NULL, message TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS cue_library(
+                  id TEXT PRIMARY KEY, cue_tag TEXT NOT NULL UNIQUE,
+                  subject_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL,
+                  year INTEGER, media_type TEXT NOT NULL DEFAULT 'movie',
+                  folder TEXT NOT NULL DEFAULT '', tmdb_id INTEGER,
+                  total_episodes INTEGER NOT NULL DEFAULT 0,
+                  saved_episodes INTEGER NOT NULL DEFAULT 0,
+                  latest_episode INTEGER NOT NULL DEFAULT 0,
+                  is_finished INTEGER NOT NULL DEFAULT 0,
+                  meta_source TEXT NOT NULL DEFAULT 'unknown',
+                  status TEXT NOT NULL DEFAULT 'active',
+                  last_check REAL NOT NULL DEFAULT 0,
+                  created REAL NOT NULL, updated REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS idx_cue_library_subject ON cue_library(subject_id);
+                CREATE INDEX IF NOT EXISTS idx_cue_library_updated ON cue_library(updated DESC);
                 CREATE INDEX IF NOT EXISTS idx_resources_source_created ON resources(source_id, created DESC);
                 CREATE INDEX IF NOT EXISTS idx_resources_created ON resources(created);
                 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created DESC);
@@ -624,6 +645,8 @@ class Store:
         ta_key = self._decrypt_setting("ta_search_api_key")
         llm_key = self._decrypt_setting("llm_api_key")
         quark_cookie = self._decrypt_setting("quark_cookie")
+        tmdb_key = self._decrypt_setting("tmdb_api_key")
+        proxy = self.get_proxy_config(private=private)
         try:
             page = max(1, min(5, int(self.get_setting("ta_search_page", "1"))))
         except (TypeError, ValueError):
@@ -636,6 +659,9 @@ class Store:
             "has_ta_search_api_key": bool(ta_key),
             "has_llm_api_key": bool(llm_key),
             "has_quark_cookie": bool(quark_cookie),
+            "has_tmdb_api_key": bool(tmdb_key),
+            "has_proxy_url": proxy["has_proxy_url"],
+            "proxy_host": proxy["proxy_host"],
             "configured": bool(
                 ta_key and (self.get_alist_fs_config(private=True)["token"] or quark_cookie)
             ),
@@ -646,9 +672,70 @@ class Store:
                     "ta_search_api_key": ta_key,
                     "llm_api_key": llm_key,
                     "quark_cookie": quark_cookie,
+                    "tmdb_api_key": tmdb_key,
+                    "proxy_url": proxy["proxy_url"],
                 }
             )
         return base
+
+    @staticmethod
+    def validate_proxy_url(raw: str) -> str:
+        """校验出站代理地址仅使用 http/https 协议，返回规范化地址。"""
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        try:
+            parsed = urlsplit(text)
+            port = parsed.port
+        except ValueError:
+            raise ValueError("代理地址端口无效") from None
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("代理地址须以 http:// 或 https:// 开头，并包含主机地址")
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            raise ValueError("代理地址不能包含路径、参数或片段")
+        if port is not None and not 1 <= port <= 65535:
+            raise ValueError("代理地址端口须在 1–65535 之间")
+        return text.rstrip("/")
+
+    def get_proxy_config(self, private: bool = False) -> dict:
+        """读取仅作用于 TA 搜与 TMDB 的出站代理配置，默认脱敏。"""
+        raw = self._decrypt_setting("proxy_url")
+        host = ""
+        if raw:
+            try:
+                parsed = urlsplit(raw)
+                host = f"{parsed.hostname or ''}:{parsed.port or (443 if parsed.scheme == 'https' else 80)}"
+            except ValueError:
+                host = "已配置"
+        return {
+            "proxy_url": raw if private else "",
+            "proxy_host": host if private or raw else "",
+            "has_proxy_url": bool(raw),
+            "configured": bool(raw),
+        }
+
+    def get_proxy_url(self) -> str:
+        """获取已解密的出站代理地址，供白名单客户端使用。"""
+        return self._decrypt_setting("proxy_url")
+
+    def get_tmdb_api_key(self) -> str:
+        """获取已解密的 TMDB API Key。"""
+        return self._decrypt_setting("tmdb_api_key")
+
+    def save_proxy_config(self, proxy_url: str = "", clear_proxy_url: bool = False) -> dict:
+        """保存或清除加密的出站代理地址，返回脱敏结果。"""
+        if clear_proxy_url:
+            value = ""
+        else:
+            value = self.validate_proxy_url(proxy_url) or self.get_setting("proxy_url", "")
+        if value:
+            encrypted = self.cipher.encrypt(value.encode()).decode()
+        else:
+            encrypted = ""
+        with self.write_db() as db:
+            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES ('proxy_url',?)", (encrypted,))
+        LOGGER.info(f"{LOG_PREFIX} action=save_proxy_config configured={bool(value)}")
+        return self.get_proxy_config(private=False)
 
     def save_alist_pipeline_config(
         self,
@@ -663,6 +750,10 @@ class Store:
         quark_cookie: str = "",
         clear_quark_cookie: bool = False,
         quark_root: str = "/",
+        tmdb_api_key: str = "",
+        clear_tmdb_api_key: bool = False,
+        proxy_url: str = "",
+        clear_proxy_url: bool = False,
     ) -> dict:
         """校验并加密保存 AList 自动转存链路配置，返回脱敏配置。"""
         from urllib.parse import urlsplit
@@ -679,6 +770,13 @@ class Store:
         if not 1 <= clean_page <= 5:
             raise ValueError("TA 搜查询页数须为 1–5 的整数")
         clean_root = normalize_cloud_path(quark_root, default="/")
+        clean_proxy = "" if clear_proxy_url else self.validate_proxy_url(proxy_url)
+        if clean_proxy:
+            encrypted_proxy = self.cipher.encrypt(clean_proxy.encode()).decode()
+        elif clear_proxy_url:
+            encrypted_proxy = ""
+        else:
+            encrypted_proxy = self.get_setting("proxy_url", "")
 
         def _secret(key: str, new: str, clear: bool) -> str:
             if clear:
@@ -699,6 +797,8 @@ class Store:
                     ("llm_model", str(llm_model or "").strip()[:120]),
                     ("quark_cookie", _secret("quark_cookie", quark_cookie, clear_quark_cookie)),
                     ("quark_root", clean_root),
+                    ("tmdb_api_key", _secret("tmdb_api_key", tmdb_api_key, clear_tmdb_api_key)),
+                    ("proxy_url", encrypted_proxy),
                 ],
             )
         LOGGER.info(f"{LOG_PREFIX} action=save_pipeline_config result=success page={clean_page}")
@@ -749,6 +849,124 @@ class Store:
         with self._quark_cookie_lock:
             self._quark_cookie_cache = (time.time(), cookie)
         return cookie
+
+    @staticmethod
+    def make_cue_tag(subject_id: str, title: str, year: int | None) -> str:
+        """生成 Cue 入库标识，用于跨重启识别同一影片的新增与补齐。"""
+        seed = f"{str(subject_id or '').strip()}|{_normalize_lib_title(title)}|{year or ''}"
+        return "CUE-" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:16].upper()
+
+    def cue_library(self) -> list[dict]:
+        """读取全部通过 Cue 入库的影片记录，按最近更新倒序。"""
+        with self.db() as db:
+            return [dict(r) for r in db.execute("SELECT * FROM cue_library ORDER BY updated DESC")]
+
+    def get_cue_library_item(self, library_id: str) -> dict | None:
+        """按片库记录 ID 读取单条影片。"""
+        with self.db() as db:
+            row = db.execute("SELECT * FROM cue_library WHERE id=?", (str(library_id or ""),)).fetchone()
+            return dict(row) if row else None
+
+    def find_cue_library_entry(self, subject_id: str = "", title: str = "", year: int | None = None) -> dict | None:
+        """按豆瓣 subject_id 或片名+年份查找已入库影片，用于新增/补齐判定。"""
+        sid = str(subject_id or "").strip()
+        with self.db() as db:
+            if sid:
+                row = db.execute(
+                    "SELECT * FROM cue_library WHERE subject_id=? ORDER BY updated DESC LIMIT 1", (sid,)
+                ).fetchone()
+                if row:
+                    return dict(row)
+            norm = _normalize_lib_title(title)
+            if not norm:
+                return None
+            rows = [dict(r) for r in db.execute("SELECT * FROM cue_library ORDER BY updated DESC")]
+            for row in rows:
+                if _normalize_lib_title(row.get("title")) != norm:
+                    continue
+                row_year = row.get("year")
+                if year and row_year and abs(int(row_year) - int(year)) > 1:
+                    continue
+                return row
+        return None
+
+    def upsert_cue_library(
+        self,
+        *,
+        title: str,
+        year: int | None = None,
+        subject_id: str = "",
+        media_type: str = "movie",
+        folder: str = "",
+        tmdb_id: int | None = None,
+        total_episodes: int = 0,
+        saved_episodes: int = 0,
+        latest_episode: int = 0,
+        is_finished: int = 0,
+        meta_source: str = "unknown",
+        status: str = "active",
+        library_id: str = "",
+        touch_last_check: bool = True,
+    ) -> dict:
+        """写入或更新 Cue 片库记录，返回完整行数据。"""
+        now = time.time()
+        cue_tag = self.make_cue_tag(subject_id, title, year)
+        existing = (
+            self.get_cue_library_item(library_id)
+            if library_id
+            else next((r for r in self.cue_library() if r["cue_tag"] == cue_tag), None)
+        )
+        if existing:
+            merged = {
+                "title": str(title or existing["title"])[:200],
+                "year": year if year is not None else existing["year"],
+                "subject_id": str(subject_id or existing["subject_id"] or ""),
+                "media_type": media_type if media_type in ("movie", "tv") else existing["media_type"],
+                "folder": str(folder or existing["folder"] or ""),
+                "tmdb_id": tmdb_id if tmdb_id is not None else existing["tmdb_id"],
+                "total_episodes": max(0, int(total_episodes or 0)),
+                "saved_episodes": max(0, int(saved_episodes or 0)),
+                "latest_episode": max(0, int(latest_episode or 0)),
+                "is_finished": 1 if is_finished else 0,
+                "meta_source": str(meta_source or existing["meta_source"] or "unknown"),
+                "status": str(status or existing["status"] or "active"),
+                "last_check": now if touch_last_check else existing["last_check"],
+            }
+            with self.write_db() as db:
+                db.execute(
+                    """UPDATE cue_library SET title=?, year=?, subject_id=?, media_type=?, folder=?,
+                       tmdb_id=?, total_episodes=?, saved_episodes=?, latest_episode=?, is_finished=?,
+                       meta_source=?, status=?, last_check=?, updated=? WHERE id=?""",
+                    (
+                        merged["title"], merged["year"], merged["subject_id"], merged["media_type"],
+                        merged["folder"], merged["tmdb_id"], merged["total_episodes"], merged["saved_episodes"],
+                        merged["latest_episode"], merged["is_finished"], merged["meta_source"],
+                        merged["status"], merged["last_check"], now, existing["id"],
+                    ),
+                )
+            return self.get_cue_library_item(existing["id"])
+        rid = uuid.uuid4().hex
+        with self.write_db() as db:
+            db.execute(
+                """INSERT INTO cue_library(id, cue_tag, subject_id, title, year, media_type, folder,
+                   tmdb_id, total_episodes, saved_episodes, latest_episode, is_finished, meta_source,
+                   status, last_check, created, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    rid, cue_tag, str(subject_id or ""), str(title or "未命名")[:200], year,
+                    media_type if media_type in ("movie", "tv") else "movie", str(folder or ""),
+                    tmdb_id, max(0, int(total_episodes or 0)), max(0, int(saved_episodes or 0)),
+                    max(0, int(latest_episode or 0)), 1 if is_finished else 0,
+                    str(meta_source or "unknown"), str(status or "active"),
+                    now if touch_last_check else 0, now, now,
+                ),
+            )
+        return self.get_cue_library_item(rid)
+
+    def delete_cue_library_item(self, library_id: str) -> bool:
+        """移除 Cue 片库记录，不删除网盘中的实际文件。"""
+        with self.write_db() as db:
+            cur = db.execute("DELETE FROM cue_library WHERE id=?", (str(library_id or ""),))
+            return cur.rowcount > 0
 
     def has_remote_password(self) -> bool:
         return bool(self.get_setting("remote_password_hash", ""))

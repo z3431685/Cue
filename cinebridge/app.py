@@ -466,6 +466,17 @@ class AlistPipelineConfigBody(Model):
     quark_cookie: str = Field(default="", max_length=8192)
     clear_quark_cookie: bool = False
     quark_root: str = Field(default="/", max_length=500)
+    tmdb_api_key: str = Field(default="", max_length=512)
+    clear_tmdb_api_key: bool = False
+    proxy_url: str = Field(default="", max_length=500)
+    clear_proxy_url: bool = False
+
+
+class AlistProxyConfigBody(Model):
+    """仅作用于 TA 搜与 TMDB 的出站代理配置请求体。"""
+
+    proxy_url: str = Field(default="", max_length=500)
+    clear_proxy_url: bool = False
 
 
 class AlistPipelineRunBody(Model):
@@ -1383,6 +1394,7 @@ def create_app(
                 "douban": None,
                 "watchlist": [],
                 "tasks": [],
+                "library": [],
                 "worker": {"enabled": False, "last_tick": 0, "message": ""},
             }
         conns = store.connections()
@@ -1416,6 +1428,7 @@ def create_app(
             "douban": subs[0] if subs else None,
             "watchlist": wl,
             "tasks": store.tasks(),
+            "library": store.cue_library(),
             "worker": {"enabled": worker, "last_tick": engine.last_tick, "message": engine.worker_error},
         }
 
@@ -1959,13 +1972,16 @@ def create_app(
                 "has_ta_search_api_key": False,
                 "has_llm_api_key": False,
                 "has_quark_cookie": False,
+                "has_tmdb_api_key": False,
+                "has_proxy_url": False,
+                "proxy_host": "",
                 "configured": False,
             }
         return {"demo_mode": False, **store.get_alist_pipeline_config(private=False)}
 
     @app.post("/api/alist/pipeline/config")
     def alist_pipeline_config_save(body: AlistPipelineConfigBody):
-        """保存 TA 搜、模型与夸克配置，所有凭据字段加密落库。"""
+        """保存 TA 搜、模型、TMDB、代理与夸克配置，所有凭据字段加密落库。"""
         _guard_demo()
         return store.save_alist_pipeline_config(
             ta_search_api_key=body.ta_search_api_key,
@@ -1978,6 +1994,10 @@ def create_app(
             quark_cookie=body.quark_cookie,
             clear_quark_cookie=body.clear_quark_cookie,
             quark_root=body.quark_root,
+            tmdb_api_key=body.tmdb_api_key,
+            clear_tmdb_api_key=body.clear_tmdb_api_key,
+            proxy_url=body.proxy_url,
+            clear_proxy_url=body.clear_proxy_url,
         )
 
     @app.post("/api/alist/pipeline/test")
@@ -1985,11 +2005,13 @@ def create_app(
         """测试 TA 搜、模型接口与夸克 Cookie 连通性，绝不回传凭据。"""
         _guard_demo()
         cfg = store.get_alist_pipeline_config(private=True)
-        result = {"ta_search": "未配置", "llm": "未配置", "quark": "未配置"}
+        result = {"ta_search": "未配置", "llm": "未配置", "quark": "未配置", "tmdb": "未配置"}
         if cfg["ta_search_api_key"]:
             from .ta_search import TASearchClient
 
-            client = TASearchClient(cfg["ta_search_api_key"], subject_id="config-test")
+            client = TASearchClient(
+                cfg["ta_search_api_key"], subject_id="config-test", proxy_url=cfg.get("proxy_url", "")
+            )
             try:
                 res = client.search("__cue_connectivity_check__", platform="quark", page=1, page_size=1)
                 result["ta_search"] = f"可用（本次返回 {len(res['items'])} 条，剩余 {res['usage'].get('remainingPages', '-')} 页）"
@@ -2018,6 +2040,19 @@ def create_app(
                 result["quark"] = str(exc) if is_safe_user_error(exc) else "连接失败"
         else:
             result["quark"] = "未获取到 Cookie（请配置 AList 夸克驱动或手填 Cookie）"
+        if cfg["tmdb_api_key"]:
+            from .tmdb import TMDBClient
+
+            tmdb = TMDBClient(
+                cfg["tmdb_api_key"], subject_id="config-test", proxy_url=cfg.get("proxy_url", "")
+            )
+            try:
+                meta = tmdb.lookup("沙丘", 2021)
+                result["tmdb"] = f"可用（匹配 {meta['title']} · TMDB ID {meta['tmdb_id']}）"
+            except Exception as exc:
+                result["tmdb"] = str(exc) if is_safe_user_error(exc) else "连接失败"
+            finally:
+                tmdb.close()
         result["ok"] = result["ta_search"].startswith("可用") and result["quark"] == "可用"
         return result
 
@@ -2030,6 +2065,79 @@ def create_app(
         except Exception as exc:
             msg = str(exc) if is_safe_user_error(exc) else "AList 自动转存失败，请检查服务配置"
             return {"ok": False, "error": msg}
+
+    @app.get("/api/alist/proxy/config")
+    def alist_proxy_config():
+        """读取仅作用于 TA 搜与 TMDB 的出站代理配置，凭据脱敏。"""
+        if is_demo:
+            return {"demo_mode": True, "proxy_url": "", "proxy_host": "", "has_proxy_url": False, "configured": False}
+        return {"demo_mode": False, **store.get_proxy_config(private=False)}
+
+    @app.post("/api/alist/proxy/config")
+    def alist_proxy_config_save(body: AlistProxyConfigBody):
+        """保存或清除加密的 HTTP 出站代理地址，仅影响 TA 搜与 TMDB 请求。"""
+        _guard_demo()
+        return store.save_proxy_config(proxy_url=body.proxy_url, clear_proxy_url=body.clear_proxy_url)
+
+    @app.post("/api/alist/proxy/test")
+    def alist_proxy_test():
+        """测试出站代理对 TA 搜与 TMDB 的连通性，绝不回传代理凭据。"""
+        _guard_demo()
+        proxy_url = store.get_proxy_url()
+        if not proxy_url:
+            return {"configured": False, "ta_search": "未配置代理", "tmdb": "未配置代理"}
+        from .connectors import proxied_client
+
+        result = {"configured": True, "ta_search": "不可达", "tmdb": "不可达"}
+        client = proxied_client(proxy_url)
+        try:
+            for name, url in (
+                ("ta_search", "https://so.ataw.top/api/open/v1/search"),
+                ("tmdb", "https://api.themoviedb.org/3/configuration"),
+            ):
+                try:
+                    resp = client.get(url, timeout=15)
+                    result[name] = "可达" if resp.status_code < 500 else "目标服务异常"
+                except Exception:
+                    result[name] = "不可达，请检查代理地址"
+        finally:
+            client.close()
+        return result
+
+    @app.get("/api/cue/library")
+    def cue_library_list():
+        """读取通过 Cue 入库的影片记录与追更进度。"""
+        if is_demo:
+            return {"demo_mode": True, "items": []}
+        return {"demo_mode": False, "items": store.cue_library()}
+
+    @app.post("/api/cue/library/{lid}/supplement")
+    def cue_library_supplement(lid: str):
+        """手动触发单条影片的补齐任务，只查询并保存缺失集数。"""
+        _guard_demo()
+        try:
+            return {"ok": True, **engine.run_library_supplement(lid)}
+        except Exception as exc:
+            msg = str(exc) if is_safe_user_error(exc) else "补齐任务失败，请检查服务配置"
+            return {"ok": False, "error": msg}
+
+    @app.post("/api/cue/library/{lid}/refresh")
+    def cue_library_refresh(lid: str):
+        """通过 TMDB 刷新单条影片的总集数、已更新集数与完结状态。"""
+        _guard_demo()
+        try:
+            return {"ok": True, "item": engine.refresh_library_metadata(lid)}
+        except Exception as exc:
+            msg = str(exc) if is_safe_user_error(exc) else "TMDB 元数据刷新失败"
+            return {"ok": False, "error": msg}
+
+    @app.delete("/api/cue/library/{lid}")
+    def cue_library_delete(lid: str):
+        """移除 Cue 片库记录，不删除夸克网盘中的实际文件。"""
+        _guard_demo()
+        if not store.delete_cue_library_item(lid):
+            raise ValueError("片库记录不存在")
+        return {"ok": True}
 
     @app.get("/api/diagnostics")
     def diagnostics():
@@ -2046,6 +2154,9 @@ def create_app(
                 "recent_events": [],
                 "alist_fs_configured": False,
                 "alist_pipeline_configured": False,
+                "tmdb_configured": False,
+                "proxy_configured": False,
+                "cue_library_count": 0,
             }
         conns = store.connections()
         return {
@@ -2054,6 +2165,9 @@ def create_app(
             "mode": store.get_setting("mode", ""),
             "alist_fs_configured": bool(store.get_alist_fs_config()["configured"]),
             "alist_pipeline_configured": bool(store.get_alist_pipeline_config()["configured"]),
+            "tmdb_configured": bool(store.get_tmdb_api_key()),
+            "proxy_configured": bool(store.get_proxy_url()),
+            "cue_library_count": len(store.cue_library()),
             "connections": [
                 {
                     "kind": c["kind"],

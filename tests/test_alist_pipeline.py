@@ -333,7 +333,9 @@ def test_engine_alist_pipeline_end_to_end(tmp_path, monkeypatch):
     http = FakeHttp()
     monkeypatch.setattr(
         "cinebridge.engine.TASearchClient",
-        lambda key, subject_id="": TASearchClient(key, http=http, subject_id=subject_id),
+        lambda key, subject_id="", proxy_url="": TASearchClient(
+            key, http=http, subject_id=subject_id, proxy_url=proxy_url
+        ),
     )
     monkeypatch.setattr(
         "cinebridge.engine.QuarkClient",
@@ -341,8 +343,15 @@ def test_engine_alist_pipeline_end_to_end(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         "cinebridge.engine.LLMJudge",
-        lambda url, key, model, subject_id="", root="/": LLMJudge(
-            url, key, model, http=http, subject_id=subject_id, root=root
+        lambda url, key, model, subject_id="", root="/", mode="create", existing_info=None: LLMJudge(
+            url,
+            key,
+            model,
+            http=http,
+            subject_id=subject_id,
+            root=root,
+            mode=mode,
+            existing_info=existing_info,
         ),
     )
     monkeypatch.setattr(Store, "get_quark_cookie", lambda self, max_age=300: "manual-cookie")

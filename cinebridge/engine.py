@@ -20,11 +20,12 @@ from .connectors import (
     choose_candidate,
     safe_poster_url,
 )
-from .core import is_safe_user_error, normalize_magnet
-from .llm_judge import LLMError, LLMJudge, fallback_decision, flatten_files
+from .core import LIBRARY_LOG_PREFIX, is_safe_user_error, normalize_magnet
+from .llm_judge import VIDEO_EXTS, LLMError, LLMJudge, fallback_decision, flatten_files, parse_episode_number
 from .p115 import P115AuthError, P115Direct
 from .quark import QuarkClient, QuarkError, extract_share_url
 from .ta_search import TASearchClient, TASearchError
+from .tmdb import TMDBClient, TMDBError
 
 DRIVE_KINDS = ("p115", "cd2")
 ALIST_MODE = "alist"
@@ -41,6 +42,18 @@ def _clean_search_title(title: str) -> str:
     text = re.sub(r"\s*[\(（]\s*(19|20)\d{2}\s*[\)）]\s*", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:120]
+
+
+def _episode_stats(files: list[dict]) -> tuple[int, int, list[int]]:
+    """从网盘文件列表统计已保存集数、最大集号与集号集合。"""
+    episodes: set[int] = set()
+    for item in files or []:
+        name = str(item.get("name") or "")
+        if name.lower().endswith(VIDEO_EXTS):
+            ep = parse_episode_number(name)
+            if ep and 1 <= ep <= 999:
+                episodes.add(ep)
+    return len(episodes), (max(episodes) if episodes else 0), sorted(episodes)
 
 
 def _default_downloader(connection):
@@ -654,8 +667,27 @@ class Engine:
             self.wake()
         return promoted
 
-    def run_alist_pipeline(self, title, year=None, subject_id="", watchlist_id=""):
-        """执行 AList 模式链路：TA 搜一页 → 模型择优命名 → 夸克网盘转存。"""
+    def _lookup_tmdb(self, title: str, year: int | None, subject: str = "") -> dict | None:
+        """按片名与年份查询 TMDB 元数据；未配置或请求失败时安全降级为 None。"""
+        key = self.store.get_tmdb_api_key()
+        if not key:
+            return None
+        client = TMDBClient(key, proxy_url=self.store.get_proxy_url(), subject_id=subject)
+        try:
+            return client.lookup(title, year)
+        except Exception as exc:
+            LOGGER.warning(
+                f"{LIBRARY_LOG_PREFIX} subject_id={subject or '-'} action=tmdb_lookup "
+                f"result=failed reason={str(exc)[:120]}"
+            )
+            return None
+        finally:
+            client.close()
+
+    def run_alist_pipeline(
+        self, title, year=None, subject_id="", watchlist_id="", mode="auto", library_id=""
+    ):
+        """执行 AList 模式链路：先判重决定新增/补齐，再 TA 搜一页 → 模型择优 → 夸克转存并回写片库。"""
         cfg = self.store.get_alist_pipeline_config(private=True)
         if not cfg["ta_search_api_key"]:
             raise TASearchError("请先在 Cue 设置中配置 TA 搜 API Key")
@@ -663,7 +695,72 @@ class Engine:
             raise QuarkError("未获取到夸克网盘 Cookie，请在 AList 配置夸克驱动或在 Cue 设置中填写")
         subject = str(subject_id or watchlist_id or "")
         query = _clean_search_title(title)
-        tas = TASearchClient(cfg["ta_search_api_key"], subject_id=subject)
+        entry = (
+            self.store.get_cue_library_item(library_id)
+            if library_id
+            else self.store.find_cue_library_entry(subject_id, title, year)
+        )
+        if mode == "supplement" and not entry:
+            raise ValueError("Cue 片库中未找到该影片，请先执行新增转存")
+        op_mode = "supplement" if (mode == "supplement" or (mode == "auto" and entry)) else "create"
+        LOGGER.info(
+            f"{LIBRARY_LOG_PREFIX} subject_id={subject or '-'} action=pipeline_start "
+            f"mode={op_mode} library_id={entry['id'] if entry else '-'} title={str(title or '')[:60]}"
+        )
+        tmdb = self._lookup_tmdb(title, year, subject)
+        quark = QuarkClient(lambda: self.store.get_quark_cookie(), subject_id=subject)
+        existing_info: dict = {}
+        target_fid = ""
+        if op_mode == "supplement":
+            folder = str(entry.get("folder") or "")
+            target_fid = quark.resolve_path(folder, root=cfg["quark_root"]) if folder else ""
+            existing_files = quark.list_files(target_fid) if target_fid else []
+            saved_count, latest_saved, existing_eps = _episode_stats(existing_files)
+            total_ep = (tmdb or {}).get("total_episodes") or int(entry.get("total_episodes") or 0)
+            missing = [n for n in range(1, total_ep + 1) if n not in set(existing_eps)] if total_ep else []
+            existing_info = {
+                "folder": folder,
+                "existing_files": [str(f.get("name") or "") for f in existing_files],
+                "existing_episodes": existing_eps,
+                "saved_episodes": saved_count,
+                "missing_episodes": missing,
+                "total_episodes": total_ep,
+                "latest_episode": (tmdb or {}).get("latest_episode") or int(entry.get("latest_episode") or 0),
+                "is_finished": bool((tmdb or {}).get("is_finished") or entry.get("is_finished")),
+            }
+            if total_ep and saved_count >= total_ep:
+                LOGGER.info(
+                    f"{LIBRARY_LOG_PREFIX} subject_id={subject or '-'} action=skip_ta_search "
+                    f"library_id={entry['id']} saved={saved_count} total={total_ep}"
+                )
+                row = self.store.upsert_cue_library(
+                    library_id=entry["id"],
+                    title=title,
+                    year=year or entry.get("year"),
+                    subject_id=subject,
+                    media_type=(tmdb or {}).get("media_type") or entry.get("media_type") or "tv",
+                    folder=folder,
+                    tmdb_id=(tmdb or {}).get("tmdb_id") or entry.get("tmdb_id"),
+                    total_episodes=total_ep,
+                    saved_episodes=saved_count,
+                    latest_episode=existing_info["latest_episode"],
+                    is_finished=1 if existing_info["is_finished"] else 0,
+                    meta_source="tmdb" if tmdb else entry.get("meta_source") or "inferred",
+                )
+                return {
+                    "status": "up_to_date",
+                    "operation": "supplement",
+                    "title": title,
+                    "folder": folder,
+                    "saved_count": 0,
+                    "saved_episodes": saved_count,
+                    "total_episodes": total_ep,
+                    "latest_episode": existing_info["latest_episode"],
+                    "is_finished": bool(existing_info["is_finished"]),
+                    "library_id": row["id"],
+                    "decision": {"skip": True, "reason": "已保存全部已更新集数"},
+                }
+        tas = TASearchClient(cfg["ta_search_api_key"], subject_id=subject, proxy_url=cfg["proxy_url"])
         candidates: list[dict] = []
         request_id = ""
         try:
@@ -710,21 +807,103 @@ class Engine:
                 cfg["llm_model"],
                 subject_id=subject,
                 root=cfg["quark_root"],
+                mode=op_mode,
+                existing_info=existing_info,
             )
             decision = judge.judge(title, year, candidates)
         else:
-            decision = fallback_decision(title, year, candidates, cfg["quark_root"])
+            decision = fallback_decision(title, year, candidates, cfg["quark_root"], op_mode, existing_info)
+        if decision.get("skip"):
+            saved_count = int(existing_info.get("saved_episodes") or 0)
+            row = self.store.upsert_cue_library(
+                library_id=entry["id"] if entry else "",
+                title=title,
+                year=year,
+                subject_id=subject,
+                media_type=(tmdb or {}).get("media_type") or entry.get("media_type") or "movie",
+                folder=existing_info.get("folder") or "",
+                tmdb_id=(tmdb or {}).get("tmdb_id") or (entry.get("tmdb_id") if entry else None),
+                total_episodes=existing_info.get("total_episodes") or 0,
+                saved_episodes=saved_count,
+                latest_episode=existing_info.get("latest_episode") or 0,
+                is_finished=1 if (tmdb or {}).get("is_finished") or entry.get("is_finished") else 0,
+                meta_source="tmdb" if tmdb else entry.get("meta_source") or "inferred",
+            )
+            LOGGER.info(
+                f"{LIBRARY_LOG_PREFIX} subject_id={subject or '-'} action=pipeline_skip "
+                f"mode={op_mode} library_id={row['id']}"
+            )
+            return {
+                "status": "up_to_date",
+                "operation": op_mode,
+                "title": title,
+                "folder": row["folder"],
+                "saved_count": 0,
+                "saved_episodes": saved_count,
+                "total_episodes": row["total_episodes"],
+                "latest_episode": row["latest_episode"],
+                "is_finished": bool(row["is_finished"]),
+                "library_id": row["id"],
+                "decision": decision,
+                "request_id": request_id,
+            }
         pick = candidates[decision["pick_index"]]
-        quark = QuarkClient(lambda: self.store.get_quark_cookie(), subject_id=subject)
-        target_fid = quark.ensure_folder(decision["folder"], root=cfg["quark_root"])
+        folder = decision.get("folder") or existing_info.get("folder") or ""
+        target_fid = target_fid or quark.ensure_folder(folder, root=cfg["quark_root"])
         pwd_id, passcode = extract_share_url(pick["share_url"], pick["password"])
         stoken = quark.get_stoken(pwd_id, passcode)
         share_files = quark.share_detail(pwd_id, stoken)
-        rename_map = decision.get("rename_map") or {}
-        selected = [
-            f for f in share_files if not f["dir"] and (not rename_map or f["name"] in rename_map)
-        ]
+        rename_map = dict(decision.get("rename_map") or {})
+        selected = [f for f in share_files if not f["dir"] and (not rename_map or f["name"] in rename_map)]
+        if op_mode == "supplement":
+            existing_names = set(existing_info.get("existing_files") or [])
+            existing_eps = set(existing_info.get("existing_episodes") or [])
+            missing_eps = set(existing_info.get("missing_episodes") or [])
+            before = len(selected)
+            selected = [
+                f
+                for f in selected
+                if f["name"] not in existing_names
+                and (
+                    (ep := parse_episode_number(f["name"])) is None
+                    or (ep not in existing_eps and (not missing_eps or ep in missing_eps))
+                )
+            ]
+            rename_map = {k: v for k, v in rename_map.items() if any(f["name"] == k for f in selected)}
+            if before != len(selected):
+                LOGGER.info(
+                    f"{LIBRARY_LOG_PREFIX} subject_id={subject or '-'} action=dedup_existing "
+                    f"library_id={entry['id']} skipped={before - len(selected)}"
+                )
         if not selected:
+            if op_mode == "supplement":
+                row = self.store.upsert_cue_library(
+                    library_id=entry["id"],
+                    title=title,
+                    year=year or entry.get("year"),
+                    subject_id=subject,
+                    media_type=decision.get("media_type") or entry.get("media_type") or "tv",
+                    folder=folder,
+                    tmdb_id=tmdb.get("tmdb_id") if tmdb else entry.get("tmdb_id"),
+                    total_episodes=existing_info.get("total_episodes") or entry.get("total_episodes") or 0,
+                    saved_episodes=int(existing_info.get("saved_episodes") or entry.get("saved_episodes") or 0),
+                    latest_episode=existing_info.get("latest_episode") or entry.get("latest_episode") or 0,
+                    is_finished=1 if (tmdb or {}).get("is_finished") or entry.get("is_finished") else 0,
+                    meta_source="tmdb" if tmdb else entry.get("meta_source") or "inferred",
+                )
+                return {
+                    "status": "up_to_date",
+                    "operation": "supplement",
+                    "title": title,
+                    "folder": row["folder"],
+                    "saved_count": 0,
+                    "saved_episodes": row["saved_episodes"],
+                    "total_episodes": row["total_episodes"],
+                    "latest_episode": row["latest_episode"],
+                    "is_finished": bool(row["is_finished"]),
+                    "library_id": row["id"],
+                    "decision": {**decision, "skip": True, "reason": "已存在集数已去重，无需重复保存"},
+                }
             raise QuarkError("夸克分享中未找到可保存的视频文件")
         task_id = quark.save_share(
             pwd_id,
@@ -735,21 +914,108 @@ class Engine:
         )
         quark.wait_task(task_id)
         renamed = quark.rename_saved_files(target_fid, rename_map)
+        final_files = quark.list_files(target_fid)
+        saved_episodes, max_saved_ep, saved_eps = _episode_stats(final_files)
+        candidate_eps = [
+            ep
+            for c in candidates
+            for f in (c.get("files") or [])
+            if (ep := parse_episode_number(f.get("name")))
+        ]
+        if tmdb:
+            total_episodes = int(tmdb.get("total_episodes") or 0)
+            latest_episode = int(tmdb.get("latest_episode") or 0)
+            is_finished = int(tmdb.get("is_finished") or 0)
+            meta_source = "tmdb"
+        else:
+            total_episodes = int(decision.get("total_episodes") or (max(candidate_eps) if candidate_eps else 0))
+            latest_episode = max(candidate_eps) if candidate_eps else max(saved_episodes, max_saved_ep)
+            is_finished = 1 if decision.get("is_finished") or (total_episodes and saved_episodes >= total_episodes) else 0
+            meta_source = "model" if decision.get("total_episodes") or decision.get("is_finished") else "inferred"
+        if total_episodes and saved_episodes >= total_episodes:
+            is_finished = 1
+        row = self.store.upsert_cue_library(
+            library_id=entry["id"] if entry else (library_id or ""),
+            title=title,
+            year=year or (entry.get("year") if entry else None),
+            subject_id=subject,
+            media_type=decision.get("media_type") or "movie",
+            folder=folder,
+            tmdb_id=tmdb.get("tmdb_id") if tmdb else (entry.get("tmdb_id") if entry else None),
+            total_episodes=total_episodes,
+            saved_episodes=saved_episodes,
+            latest_episode=latest_episode,
+            is_finished=is_finished,
+            meta_source=meta_source,
+            status="active",
+        )
         LOGGER.info(
             f"{ALIST_LOG_PREFIX} subject_id={subject or '-'} action=pipeline_done "
-            f"watchlist_id={watchlist_id or '-'} requestId={request_id or '-'} "
-            f"folder={decision['folder']} saved={len(selected)} renamed={len(renamed)}"
+            f"mode={op_mode} library_id={row['id']} watchlist_id={watchlist_id or '-'} "
+            f"requestId={request_id or '-'} folder={folder} saved={len(selected)} "
+            f"renamed={len(renamed)} saved_episodes={saved_episodes} total_episodes={total_episodes}"
         )
         return {
             "status": "saved",
+            "operation": op_mode,
             "title": title,
             "query": query,
-            "folder": decision["folder"],
+            "folder": folder,
             "saved_count": len(selected),
+            "saved_episodes": saved_episodes,
+            "total_episodes": total_episodes,
+            "latest_episode": latest_episode,
+            "is_finished": bool(is_finished),
+            "meta_source": meta_source,
+            "cue_tag": row["cue_tag"],
+            "library_id": row["id"],
             "renamed_files": renamed,
             "decision": decision,
             "request_id": request_id,
         }
+
+    def refresh_library_metadata(self, library_id: str) -> dict:
+        """刷新单条 Cue 片库记录的 TMDB 元数据，无 Key 时给出明确提示。"""
+        row = self.store.get_cue_library_item(library_id)
+        if not row:
+            raise ValueError("片库记录不存在")
+        tmdb = self._lookup_tmdb(row["title"], row["year"], row.get("subject_id") or "")
+        if not tmdb:
+            raise TMDBError("未配置 TMDB API Key 或 TMDB 查询失败，请检查设置与代理")
+        updated = self.store.upsert_cue_library(
+            library_id=row["id"],
+            title=row["title"],
+            year=row["year"],
+            subject_id=row.get("subject_id") or "",
+            media_type=tmdb["media_type"],
+            folder=row["folder"],
+            tmdb_id=tmdb["tmdb_id"],
+            total_episodes=tmdb["total_episodes"],
+            saved_episodes=row["saved_episodes"],
+            latest_episode=tmdb["latest_episode"],
+            is_finished=tmdb["is_finished"],
+            meta_source="tmdb",
+            touch_last_check=False,
+        )
+        LOGGER.info(
+            f"{LIBRARY_LOG_PREFIX} subject_id={row.get('subject_id') or '-'} action=refresh_metadata "
+            f"library_id={row['id']} status={tmdb['status'] or '-'} "
+            f"total_episodes={tmdb['total_episodes']} latest_episode={tmdb['latest_episode']}"
+        )
+        return updated
+
+    def run_library_supplement(self, library_id: str) -> dict:
+        """从 Cue 片库手动触发单条影片的补齐任务。"""
+        row = self.store.get_cue_library_item(library_id)
+        if not row:
+            raise ValueError("片库记录不存在")
+        return self.run_alist_pipeline(
+            row["title"],
+            row["year"],
+            subject_id=row.get("subject_id") or "",
+            mode="supplement",
+            library_id=row["id"],
+        )
 
     def _alist_search_waiting_inner(self):
         """AList 模式下按豆瓣片单逐条执行 TA 搜与夸克转存。"""

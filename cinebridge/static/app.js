@@ -22,6 +22,7 @@
   const tasksPill = $("#tasks-pill");
   const tasksPillLabel = $("#tasks-pill-label");
   const syncDoubanTopBtn = $("#sync-douban-top");
+  const openLibraryBtn = $("#open-library");
   const openSettingsBtn = $("#open-settings");
   const brandLink = $("#brand-link");
   const toastEl = $("#toast");
@@ -342,6 +343,10 @@
       path: "/",
       listing: null,
       content: null,
+    },
+    library: {
+      filter: "all",
+      query: "",
     },
   };
 
@@ -1322,8 +1327,11 @@
       .map((w) => `${w.id}:${w.status}:${w.task_id || ""}:${w.best_magnet ? 1 : 0}`)
       .join("|");
     const srcs = (data.sources || []).map((s) => `${s.id}:${s.enabled}`).join(",");
+    const lib = (data.library || [])
+      .map((r) => `${r.id}:${r.saved_episodes}:${r.total_episodes}:${r.latest_episode}:${r.is_finished}:${r.meta_source}`)
+      .join("|");
     const remoteFlag = `${Boolean(data.remote_password_enabled)}:${Boolean(data.is_external_request)}:${data.lan_url || ""}`;
-    return `${data.mode}|${data.has_source}|${data.setup_done}|${remoteFlag}|${drive}|${douban}|${srcs}|${tasks}|${wl}`;
+    return `${data.mode}|${data.has_source}|${data.setup_done}|${remoteFlag}|${drive}|${douban}|${srcs}|${tasks}|${wl}|${lib}`;
   }
 
   /* ---------- 数据源构建（4K 精选 & 我的片单） ---------- */
@@ -1541,9 +1549,12 @@
 
     const isHome = state.view === "home";
     document.body.classList.toggle("view-home", isHome);
-    document.body.classList.toggle("view-setup", !isHome);
+    document.body.classList.toggle("view-setup", state.view === "setup");
+    document.body.classList.toggle("view-library", state.view === "library");
     document.body.classList.toggle("is-demo", Boolean(d.demo_mode));
     dockWrap.hidden = !isHome;
+    openLibraryBtn.hidden = Boolean(d.demo_mode);
+    openLibraryBtn.classList.toggle("active", state.view === "library");
 
     if (state.view === "setup") {
       modePill.hidden = true;
@@ -1566,6 +1577,10 @@
           modeLabel.textContent = "连接 115";
           modePill.title = "点击扫码连接 115 网盘或切换纯复制磁力";
         }
+      } else if (d.mode === "alist") {
+        modeDot.classList.add("ok");
+        modeLabel.textContent = "AList · 夸克转存";
+        modePill.title = "豆瓣追更 → TA 搜 → 模型判定 → 夸克网盘规范命名";
       } else {
         modeDot.classList.add("blue");
         modeLabel.textContent = "纯复制磁力";
@@ -3408,6 +3423,12 @@
       const el = $(sel);
       if (el && !el.value.trim()) el.value = val;
     }
+    const proxyEl = $("#alist-proxy-url");
+    if (proxyEl) {
+      proxyEl.placeholder = cfg.proxy_host
+        ? `已配置代理 ${cfg.proxy_host}（留空保持原值）`
+        : "HTTP 出站代理，仅用于 TA 搜与 TMDB，例如 http://127.0.0.1:7890";
+    }
     const badge = $("#alist-pipeline-badge");
     if (badge) {
       badge.textContent = cfg.configured ? "已配置" : "未配置";
@@ -3727,9 +3748,15 @@ volumes:
                 <input id="llm-model" class="input" type="text" placeholder="模型名称，例如 deepseek-chat" aria-label="模型名称" />
                 <input id="quark-cookie" class="input" type="password" autocomplete="off" placeholder="夸克 Cookie（留空则实时从 AList 夸克驱动读取）" aria-label="夸克 Cookie" />
                 <input id="quark-root" class="input" type="text" value="/" placeholder="夸克网盘目标根目录，默认 /" aria-label="夸克目标根目录" />
+                <input id="tmdb-api-key" class="input" type="password" autocomplete="off" placeholder="TMDB API Key（用于获取总集数、已更新集数与完结状态）" aria-label="TMDB API Key" />
+                <input id="alist-proxy-url" class="input" type="text" placeholder="HTTP 出站代理，仅用于 TA 搜与 TMDB，例如 http://127.0.0.1:7890" aria-label="出站代理地址" />
+                <label class="check-row" style="display:flex;align-items:center;gap:6px;font-size:12px;opacity:0.8;">
+                  <input id="alist-proxy-clear" type="checkbox" /> 清除已保存的代理地址
+                </label>
                 <div class="btn-row">
                   <button type="submit" class="primary btn-sm">保存自动转存配置</button>
                   <button type="button" class="ghost btn-sm" data-action="alist-pipeline-test">测试连通性</button>
+                  <button type="button" class="ghost btn-sm" data-action="alist-proxy-test">测试代理</button>
                 </div>
               </form>
               <div class="input-row" style="margin-top:10px;">
@@ -3980,6 +4007,145 @@ volumes:
     }
   }
 
+  /* ---------- Cue 片库页面 ---------- */
+
+  function libraryProgressPercent(item) {
+    const total = Number(item.total_episodes || 0);
+    const saved = Number(item.saved_episodes || 0);
+    if (total > 0) return Math.max(0, Math.min(100, Math.round((saved / total) * 100)));
+    if (item.media_type === "movie") return saved > 0 ? 100 : 0;
+    return 0;
+  }
+
+  function libraryMetaLabel(source) {
+    if (source === "tmdb") return "TMDB";
+    if (source === "model") return "模型推断";
+    if (source === "inferred") return "文件名推断";
+    return "未知";
+  }
+
+  function renderLibraryRowsHtml() {
+    const items = state.data?.library || [];
+    const q = String(state.library.query || "").trim().toLowerCase();
+    const filter = state.library.filter || "all";
+    const filtered = items.filter((item) => {
+      if (filter === "ongoing" && Number(item.is_finished)) return false;
+      if (filter === "finished" && !Number(item.is_finished)) return false;
+      if (!q) return true;
+      return `${item.title || ""} ${item.cue_tag || ""} ${item.folder || ""}`.toLowerCase().includes(q);
+    });
+    if (!filtered.length) {
+      return `<div class="empty-row">${
+        items.length
+          ? "当前筛选条件下没有影片。"
+          : "还没有通过 Cue 入库的影片。在「设置 → 2. 影片去向 → AList · 夸克转存」配置并转存后，影片会自动记录在这里。"
+      }</div>`;
+    }
+    return `
+      <ul class="row-list library-list">
+        ${filtered
+          .map((item) => {
+            const total = Number(item.total_episodes || 0);
+            const saved = Number(item.saved_episodes || 0);
+            const latest = Number(item.latest_episode || 0);
+            const finished = Boolean(Number(item.is_finished));
+            const pct = libraryProgressPercent(item);
+            const typeBadge =
+              item.media_type === "tv"
+                ? `<span class="badge blue">电视剧</span>`
+                : `<span class="badge">电影</span>`;
+            const statusBadge = finished
+              ? `<span class="badge ok">已完结</span>`
+              : `<span class="badge warn">追更中</span>`;
+            const episodesText =
+              item.media_type === "tv"
+                ? `已保存 ${saved} 集 / 总 ${total || "?"} 集 · 已更新至第 ${latest || "?"} 集`
+                : `${saved > 0 ? "已入库" : "待入库"} · 来源 ${libraryMetaLabel(item.meta_source)}`;
+            return `
+              <li class="row-item library-item">
+                <div class="row-main">
+                  <div class="row-title">${esc(cleanMovieTitle(item.title))}${
+                    item.year ? ` <span class="library-year num">(${esc(item.year)})</span>` : ""
+                  }</div>
+                  <div class="row-sub library-badges">
+                    ${typeBadge}${statusBadge}
+                    <span class="badge muted">${libraryMetaLabel(item.meta_source)}</span>
+                    <span class="library-cue-tag num">${esc(item.cue_tag || "")}</span>
+                  </div>
+                  <div class="library-progress">
+                    <progress class="task-progress" max="100" value="${pct}"></progress>
+                    <span class="library-progress-text num">${episodesText}${item.media_type === "tv" ? ` · ${pct}%` : ""}</span>
+                  </div>
+                  <div class="library-item-foot">
+                    <span>目录：${esc(item.folder || "—")}</span>
+                    <span>最近检测 ${formatRelativeTime(item.last_check)}</span>
+                  </div>
+                </div>
+                <div class="row-actions library-actions">
+                  ${
+                    finished
+                      ? ""
+                      : `<button type="button" class="primary btn-sm" data-action="library-supplement" data-lid="${esc(
+                          item.id
+                        )}">手动补全</button>`
+                  }
+                  <button type="button" class="ghost btn-sm" data-action="library-refresh" data-lid="${esc(
+                    item.id
+                  )}">刷新 TMDB</button>
+                  <button type="button" class="text-link danger" data-action="library-remove" data-lid="${esc(
+                    item.id
+                  )}">移除记录</button>
+                </div>
+              </li>
+            `;
+          })
+          .join("")}
+      </ul>
+    `;
+  }
+
+  function renderLibraryView() {
+    const items = state.data?.library || [];
+    const finished = items.filter((x) => Number(x.is_finished)).length;
+    const ongoing = items.length - finished;
+    const totalEps = items.reduce((acc, x) => acc + Number(x.total_episodes || 0), 0);
+    const savedEps = items.reduce((acc, x) => acc + Number(x.saved_episodes || 0), 0);
+    const filter = state.library.filter || "all";
+    contentEl.innerHTML = `
+      <div class="library-shell">
+        <div class="library-head">
+          <div>
+            <div class="library-eyebrow">CUE LIBRARY</div>
+            <h1 class="library-title">Cue 片库</h1>
+            <p class="library-sub">记录通过 Cue 转存到夸克网盘的影片与追更进度，未完结影片可手动触发补全。</p>
+          </div>
+          <div class="library-head-actions">
+            <button type="button" class="ghost btn-sm" data-action="open-library-settings">转存设置</button>
+            <button type="button" class="ghost btn-sm" data-action="library-back">返回首页</button>
+          </div>
+        </div>
+        <div class="library-stats">
+          <div class="library-stat"><span class="library-stat-label">已收录</span><strong class="num">${items.length}</strong></div>
+          <div class="library-stat"><span class="library-stat-label">追更中</span><strong class="num">${ongoing}</strong></div>
+          <div class="library-stat"><span class="library-stat-label">已完结</span><strong class="num">${finished}</strong></div>
+          <div class="library-stat"><span class="library-stat-label">已保存 / 总集数</span><strong class="num">${savedEps} / ${totalEps}</strong></div>
+        </div>
+        <div class="library-toolbar">
+          <div class="segmented compact" role="tablist" aria-label="片库筛选">
+            <button type="button" class="${filter === "all" ? "active" : ""}" data-action="library-filter" data-filter="all">全部 (${items.length})</button>
+            <button type="button" class="${filter === "ongoing" ? "active" : ""}" data-action="library-filter" data-filter="ongoing">追更中 (${ongoing})</button>
+            <button type="button" class="${filter === "finished" ? "active" : ""}" data-action="library-filter" data-filter="finished">已完结 (${finished})</button>
+          </div>
+          <input id="library-filter-input" class="input library-search" type="search" value="${esc(
+            state.library.query || ""
+          )}" placeholder="搜索片名、Cue 标识或目录..." aria-label="搜索 Cue 片库" />
+        </div>
+        <div id="library-list-slot">${renderLibraryRowsHtml()}</div>
+        <p class="library-footnote">总集数、已更新集数与完结状态优先取自 TMDB（可在设置中配置自定义 API Key 与出站代理）；未配置时由模型或文件名推断。移除记录不会删除网盘中的文件。</p>
+      </div>
+    `;
+  }
+
   /* ---------- 核心业务流程 ---------- */
 
   function refreshLiveSurfaces() {
@@ -4009,6 +4175,9 @@ volumes:
         renderStageFrame();
       }
     }
+    if (state.view === "library" && document.activeElement?.id !== "library-filter-input") {
+      renderLibraryView();
+    }
     if (state.drawerMode === "search") {
       updateDrawerHtmlPreservingScroll(renderSearchDrawerHtml(false));
     } else if (state.drawerMode === "sheet") {
@@ -4031,9 +4200,12 @@ volumes:
       state.setupMode = data.has_115 ? "115" : data.mode || "magnet";
       // 开箱第 0 秒直达满血 3D Cover Flow 海报舞台，仅当非演示模式且 URL 显式带 #setup 才进向导页
       const wantSetup = !data.demo_mode && window.location.hash === "#setup";
-      state.view = wantSetup ? "setup" : "home";
+      const wantLibrary = !data.demo_mode && window.location.hash === "#library";
+      state.view = wantSetup ? "setup" : wantLibrary ? "library" : "home";
       if (state.view === "setup") {
         renderSetupView({ animate: true });
+      } else if (state.view === "library") {
+        renderLibraryView();
       } else {
         renderHomeView({ animate: true, choreo: "intro" });
       }
@@ -5044,11 +5216,18 @@ volumes:
           llm_model: $("#llm-model")?.value || "",
           quark_cookie: $("#quark-cookie")?.value || "",
           quark_root: $("#quark-root")?.value || "/",
+          tmdb_api_key: $("#tmdb-api-key")?.value || "",
+          proxy_url: $("#alist-proxy-url")?.value || "",
+          clear_proxy_url: Boolean($("#alist-proxy-clear")?.checked),
         },
       });
       $("#ta-search-api-key").value = "";
       $("#llm-api-key").value = "";
       $("#quark-cookie").value = "";
+      $("#tmdb-api-key").value = "";
+      $("#alist-proxy-url").value = "";
+      const clearProxy = $("#alist-proxy-clear");
+      if (clearProxy) clearProxy.checked = false;
       applyAlistPipelineConfigToForm(saved);
       showToast("自动转存配置已加密保存");
     } catch (err) {
@@ -5059,14 +5238,19 @@ volumes:
   });
 
   document.addEventListener("click", async (e) => {
-    const btn = e.target.closest?.("[data-action='alist-pipeline-test'], [data-action='alist-pipeline-run']");
+    const btn = e.target.closest?.(
+      "[data-action='alist-pipeline-test'], [data-action='alist-pipeline-run'], [data-action='alist-proxy-test']"
+    );
     if (!btn || btn.disabled) return;
     const action = btn.dataset.action;
     if (btn) btn.disabled = true;
     try {
       if (action === "alist-pipeline-test") {
         const res = await api("/api/alist/pipeline/test", { method: "POST" });
-        showToast(`TA 搜：${res.ta_search}｜模型：${res.llm}｜夸克：${res.quark}`);
+        showToast(`TA 搜：${res.ta_search}｜模型：${res.llm}｜夸克：${res.quark}｜TMDB：${res.tmdb}`);
+      } else if (action === "alist-proxy-test") {
+        const res = await api("/api/alist/proxy/test", { method: "POST" });
+        showToast(res.configured ? `代理 TA 搜：${res.ta_search}｜TMDB：${res.tmdb}` : "尚未配置出站代理");
       } else if (action === "alist-pipeline-run") {
         const title = ($("#alist-pipeline-title")?.value || "").trim();
         if (!title) {
@@ -5443,8 +5627,79 @@ volumes:
     closeDialog();
   });
 
+  document.addEventListener("click", async (e) => {
+    const btn = e.target.closest?.("[data-action^='library-'], [data-action='open-library-settings']");
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.action;
+    const lid = btn.dataset.lid || "";
+    if (action === "library-back") {
+      if (window.location.hash === "#library") history.replaceState(null, "", "#home");
+      state.view = "home";
+      renderTopbarAndDock();
+      renderHomeView({ animate: true, choreo: "intro" });
+      return;
+    }
+    if (action === "open-library-settings") {
+      openSettingsDialog();
+      return;
+    }
+    if (action === "library-filter") {
+      state.library.filter = btn.dataset.filter || "all";
+      renderLibraryView();
+      return;
+    }
+    if (!lid) return;
+    btn.disabled = true;
+    try {
+      if (action === "library-supplement") {
+        showToast("正在查询缺失集数并补齐，请稍候...");
+        const res = await api(`/api/cue/library/${encodeURIComponent(lid)}/supplement`, { method: "POST" });
+        if (res.ok) {
+          showToast(
+            res.status === "up_to_date"
+              ? "当前已保存全部已更新集数，无需补齐"
+              : `${res.operation === "supplement" ? "补齐" : "新增"}完成：已保存 ${res.saved_episodes} 集`
+          );
+        } else {
+          showToast(sanitizeUserErrorMessage(res.error || "补全失败", "补全任务失败"));
+        }
+      } else if (action === "library-refresh") {
+        const res = await api(`/api/cue/library/${encodeURIComponent(lid)}/refresh`, { method: "POST" });
+        if (res.ok) {
+          showToast("TMDB 元数据已刷新");
+        } else {
+          showToast(sanitizeUserErrorMessage(res.error || "刷新失败", "TMDB 刷新失败"));
+        }
+      } else if (action === "library-remove") {
+        if (!window.confirm("仅移除 Cue 片库记录，不会删除夸克网盘中的文件，确认继续？")) return;
+        await api(`/api/cue/library/${encodeURIComponent(lid)}`, { method: "DELETE" });
+        showToast("已从 Cue 片库移除记录");
+      }
+      await loadState({ silent: true });
+      refreshLiveSurfaces();
+    } catch (err) {
+      showToast(sanitizeUserErrorMessage(err, "片库操作失败"));
+    } finally {
+      if (btn.isConnected) btn.disabled = false;
+    }
+  });
+
+  document.addEventListener("input", (e) => {
+    if (e.target?.id !== "library-filter-input") return;
+    state.library.query = e.target.value;
+    const slot = $("#library-list-slot");
+    if (slot) slot.innerHTML = renderLibraryRowsHtml();
+  });
+
   openSettingsBtn.addEventListener("click", () => openSettingsDialog());
   modePill.addEventListener("click", () => openSettingsDialog());
+  openLibraryBtn.addEventListener("click", () => {
+    if (window.location.hash !== "#library") window.location.hash = "#library";
+    else if (state.view !== "library") {
+      state.view = "library";
+      renderLibraryView();
+    }
+  });
 
   brandLink.addEventListener("click", (e) => {
     e.preventDefault();
@@ -5453,12 +5708,15 @@ volumes:
       closeDrawer();
       return;
     }
-    if (state.view === "setup") {
-      if (window.location.hash === "#setup") history.replaceState(null, "", "#home");
+    if (state.view === "setup" || state.view === "library") {
+      if (window.location.hash === "#setup" || window.location.hash === "#library") {
+        history.replaceState(null, "", "#home");
+      }
       contentEl.classList.add("view-fading");
       setTimeout(() => {
         contentEl.classList.remove("view-fading");
         state.view = "home";
+        renderTopbarAndDock();
         renderHomeView({ animate: true, choreo: "intro" });
       }, 180);
     }
@@ -5468,7 +5726,8 @@ volumes:
     const d = state.data;
     if (!d || d.demo_mode) return;
     const wantSetup = window.location.hash === "#setup";
-    const nextView = wantSetup ? "setup" : "home";
+    const wantLibrary = window.location.hash === "#library";
+    const nextView = wantSetup ? "setup" : wantLibrary ? "library" : "home";
     if (state.view !== nextView) {
       stopQrPoll();
       state.qr = null;
@@ -5479,9 +5738,12 @@ volumes:
       if (nextView === "setup") {
         state.setupMode = d.has_115 ? "115" : d.mode || "magnet";
         renderSetupView({ animate: true });
+      } else if (nextView === "library") {
+        renderLibraryView();
       } else {
         renderHomeView({ animate: true, choreo: "intro" });
       }
+      renderTopbarAndDock();
     }
   });
 

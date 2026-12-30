@@ -212,6 +212,19 @@ def pooled_client():
     return _PooledHttpProxy()
 
 
+def proxied_client(proxy_url: str):
+    """创建仅用于白名单服务的出站代理客户端，不污染全局共享连接池。"""
+    return httpx.Client(
+        verify=_TLS_CTX,
+        timeout=_POOL_TIMEOUT,
+        limits=_POOL_LIMITS,
+        follow_redirects=False,
+        trust_env=False,
+        proxy=proxy_url or None,
+        headers={"User-Agent": "CineBridge/0.1 (self-hosted media organizer)"},
+    )
+
+
 def limited_get(http, url, headers=None, limit=8 * 1024 * 1024):
     with http.stream("GET", url, headers=headers or {}) as response:
         response.raise_for_status()
